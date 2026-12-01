@@ -28,8 +28,10 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " floats <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Monitor a memory range for float values and log to file\n"
               << " filter <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Filter a memory range for float values and log to file\n"
               << " filterall <pty target> [interval_ms] [stride] \n  - Continuously filter the entire process memory for float values and log to file\n"
+              << " refilter <stride>                             - Refilter the entire process memory for float values and log to file\n"
               << " stopfloats                                    - Stop the float range monitor\n"
               << " stopfilter                                    - Stop the float filter\n"
+              << " stopfilterall                                 - Stop the continuous float filter\n"
               << " scanfloat <min_float> <max_float> [output_file] [stride] \n  - Scan entire user-space memory for floats in range\n"
               << " pid <NewPID>                                  - Switch to a different target PID\n"
               << " memmap [Filename]                             - Print memory map of the target process and optionally save to file\n"
@@ -625,7 +627,37 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             ProcessHelper::SetFloatFiltering(false);
             ProcessHelper::StopFilterAll();
             std::cout << "[+] Filter stop requested.\n" << std::flush;
-        } 
+        }
+        else if (cmd == "refilter") {
+            if (!ProcessHelper::IsFilterAllRunning()) {
+                std::cout << "[-] filterall is not running. Start 'filterall' first.\n";
+                continue;
+            }
+
+            if (ProcessHelper::IsRefilterRunning()) {
+                std::cout << "[-] A refilter scan is already running on a background thread.\n";
+                continue;
+            }
+
+            SIZE_T stride = 0;
+            if (!args.empty()) {
+                try {
+                    size_t idx = 0;
+                    stride = static_cast<SIZE_T>(std::stoull(args[0], &idx, 0));
+                    if (idx != args[0].size() || stride < sizeof(float)) {
+                        std::cout << "[-] Invalid stride (must be at least 4 bytes): '" << args[0] << "'.\n";
+                        continue;
+                    }
+                } catch (...) {
+                    std::cout << "[-] Invalid stride value.\n";
+                    continue;
+                }
+            }
+
+            if (!ProcessHelper::RefilterFilterAll(hProcess, stride)) {
+                std::cout << "[-] Failed to launch background refilter thread.\n";
+            }
+        }
         else {
             std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";
         }

@@ -30,5 +30,7 @@ namespace ProcessHelper {
     bool IsFloatFiltering();
     void SetFloatFiltering(bool active);
     void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride);
+    bool IsRefilterRunning();
+    bool RefilterFilterAll(HANDLE hProcess, SIZE_T stride = sizeof(float));
 
 }
