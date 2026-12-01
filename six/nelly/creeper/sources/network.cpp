@@ -1,7 +1,11 @@
 #include "network.h"
 #include <iostream>
+#include <iomanip>
 #include <thread>
 #include <atomic>
+#include <cstdint>
+#include <sstream>
+#include <random>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -138,3 +142,39 @@ bool IsServerConnected() {
 bool SendToServer(const std::string& message) {
     return g_netClient.SendString(message);
 } //\ SendToServer
+
+bool SendTestSamples(int sampleCount) {
+    if (sampleCount <= 0) {
+        std::cerr << "[-] Sample count must be greater than 0.\n";
+        return false;
+    }
+
+    if (!g_netClient.IsConnected()) {
+        std::cerr << "[-] Not connected to a server. Run 'connect <ip> <port>' first.\n";
+        return false;
+    }
+
+    static std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<float> valDist(0.0f, 1000.0f);
+    std::uniform_int_distribution<uintptr_t> baseDist(0x1000ULL, 0xFFFF0000ULL);
+
+    uintptr_t addr = baseDist(rng) & ~0x3ULL; // 4-byte aligned base address
+    std::ostringstream payload;
+
+    for (int i = 0; i < sampleCount; ++i) {
+        float val = valDist(rng);
+        payload << "<0x" << std::hex << addr << std::dec
+                << "," << std::fixed << std::setprecision(4) << val << ">";
+        // Step by 4 or 8 bytes so adjacent addresses pair cleanly in buildClosestAddressPairs
+        addr += (i % 2 == 0) ? 0x4ULL : 0x8ULL;
+    }
+    payload << "\n"; // Trailing newline triggers immediate line parsing in parseChunk()
+
+    std::string wireData = payload.str();
+    bool sent = g_netClient.SendString(wireData);
+    if (sent) {
+        std::cout << "[+] Sent " << sampleCount << " test sample(s) (" << wireData.size()
+                  << " bytes) to server.\n" << std::flush;
+    }
+    return sent;
+}//\ SendTestSamples

@@ -16,6 +16,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " pipe <pipe_name>                              - Create a custom named pipe for data streaming\n"
               << " connect <IP> <Port>                           - Connect to a remote server for data streaming\n"
               << " disconnect                                    - Disconnect from the remote server\n"
+              << " sendtest <num_samples>                        - Send test samples to the connected server\n"
               << " getbase                                       - Get remote process base address\n"
               << " modules                                       - List all loaded modules and base addresses\n" 
               << " readaddr <HexAddress> [Size]                  - Read specific memory address\n"
@@ -548,6 +549,30 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             DisconnectServer();
             std::cout << "[+] Network connection closed.\n" << std::flush;
         }
+        else if (cmd == "sendtest") {
+            if (args.empty()) {
+                std::cout << "[-] Usage: sendtest <num_samples>\n";
+                std::cout << "    Example: test 20\n";
+                continue;
+            }
+
+            int count = 0;
+            try {
+                size_t parsedIdx = 0;
+                count = std::stoi(args[0], &parsedIdx);
+                if (parsedIdx != args[0].size()) {
+                    std::cout << "[-] Invalid sample count: '" << args[0] << "'.\n";
+                    continue;
+                }
+            } catch (...) {
+                std::cout << "[-] Invalid sample count: '" << args[0] << "'.\n";
+                continue;
+            }
+
+            // SendTestSamples checks IsServerConnected() / g_netClient.IsConnected()
+            // and prints a status or error line directly.
+            SendTestSamples(count);
+        } //\ test
         else {
             std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";
         }

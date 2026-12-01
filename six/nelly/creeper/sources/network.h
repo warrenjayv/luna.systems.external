@@ -26,3 +26,4 @@ public:
     void DisconnectServer();
     bool IsServerConnected();
     bool SendToServer(const std::string& message);
+    bool SendTestSamples(int samplecount);
