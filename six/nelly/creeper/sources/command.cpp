@@ -39,6 +39,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " getrange <key>                                - Retrieve a saved address range by key\n"
               << " findreg <hex_address_or_key>                  - Find register offsets pointing to a specific address\n"
               << " ptr <hex_address_or_key>                      - Scan for static pointers pointing to a specific address\n"
+              << "batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
               << " exit                                          - Close handle and exit session\n\n";
 }
 
@@ -657,6 +658,52 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             if (!ProcessHelper::RefilterFilterAll(hProcess, stride)) {
                 std::cout << "[-] Failed to launch background refilter thread.\n";
             }
+        } else if (cmd == "batch") {
+            if (args.size() < 2) {
+                std::cout << "[-] Usage: batch <1..N> <pty target> [interval_ms]\n";
+                continue;
+            }
+
+            size_t batchNum = 0;
+            try {
+                size_t idx = 0;
+                batchNum = static_cast<size_t>(std::stoull(args[0], &idx, 10));
+                if (idx != args[0].size() || batchNum == 0) {
+                    std::cout << "[-] Invalid batch number (must be 1..N): '" << args[0] << "'.\n";
+                    continue;
+                }
+            } catch (...) {
+                std::cout << "[-] Invalid batch number: '" << args[0] << "'.\n";
+                continue;
+            }
+
+            std::string ptyTarget = args[1];
+            int intervalMs = 200;
+            if (args.size() >= 3) {
+                try {
+                    intervalMs = std::stoi(args[2]);
+                } catch (...) {
+                    std::cout << "[-] Invalid interval_ms: '" << args[2] << "'.\n";
+                    continue;
+                }
+            }
+
+            size_t available = ProcessHelper::GetFilterAllBatchCount();
+            if (available == 0) {
+                std::cout << "[-] No batches available from filterall yet. Run 'filterall' first.\n";
+                continue;
+            }
+            if (batchNum > available) {
+                std::cout << "[-] Batch #" << batchNum << " out of range (1.." << available << ").\n";
+                continue;
+            }
+
+            if (!ProcessHelper::StartBatchSender(hProcess, targetPid, batchNum, ptyTarget, intervalMs)) {
+                std::cout << "[-] Failed to start batch sender for batch #" << batchNum << ".\n";
+            }
+        }
+        else if (cmd == "batchclear") {
+            ProcessHelper::ClearBatchSenderData();
         }
         else {
             std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";

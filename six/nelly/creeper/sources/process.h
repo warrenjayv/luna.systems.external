@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <string>
 #include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace ProcessHelper {
     HANDLE OpenProcessRead(DWORD processId);
@@ -32,5 +35,13 @@ namespace ProcessHelper {
     void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride);
     bool IsRefilterRunning();
     bool RefilterFilterAll(HANDLE hProcess, SIZE_T stride = sizeof(float));
-
+    bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs, const std::vector<uintptr_t>& addresses);
+    void StopBatchMonitor();
+    bool IsBatchRunning();
+    void ClearUserBatches();
+    size_t GetFilterAllBatchCount();
+    bool StartBatchSender(HANDLE hProcess, DWORD processId, size_t batchNumberOneBased, const std::string& ptyTarget, int intervalMs = 200);
+    void StopBatchSender();
+    void ClearBatchSenderData();
+    bool IsBatchSenderRunning();
 }
