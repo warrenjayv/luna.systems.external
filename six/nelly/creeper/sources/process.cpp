@@ -1,5 +1,6 @@
 #include "process.h"
 #include "resolver.h"
+#include "network.h"
 
 #include <windows.h>
 #include <winternl.h>
@@ -87,6 +88,14 @@ static std::mutex g_pipeMutex;
 static HANDLE g_hFloatMonitorThread = NULL;
 static std::atomic<bool> g_isFloatFiltering{false};
 static HANDLE g_hFloatFilterThread = NULL;
+std::atomic<bool> g_isFilterAllRunning{false};
+std::thread g_filterAllThread;
+
+void JoinFilterAllThreadIfNeeded() {
+    if (g_filterAllThread.joinable()) {
+        g_filterAllThread.join();
+    }
+} //\ JoinFilterAllThreadIfNeeded
 
 struct ActivePipe {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
@@ -1552,8 +1561,392 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
         std::cout << "[*] Aborting active float scan...\n";
     } //\ StopFloatScan
 
+    struct FloatHeuristicParams {
+        float maxDistance = 10000.0f;          // Max allowed distance / coordinate range (meters)
+        float maxSpeedMetersPerSec = 10.0f;    // Average human running speed cap (~10 m/s; tune as needed)
+        float minChangeThreshold = 0.001f;     // Minimum delta to count as a real movement hit
+    }; //\ FloatHeuristicParams
 
+    struct LiveFloatEntry {
+        uintptr_t address;
+        float initialValue;
+        float prevValue;
+        float currentValue;
+        float totalDistance;
+        int changeCount;
+        std::chrono::steady_clock::time_point lastSampleTime;
+    }; //\ LiveFloatEntry
 
+    bool IsReadableFloatPage(const MEMORY_BASIC_INFORMATION& mbi) {
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        DWORD prot = mbi.Protect & 0xFF;
+        return (prot == PAGE_READONLY ||
+                prot == PAGE_READWRITE ||
+                prot == PAGE_WRITECOPY ||
+                prot == PAGE_EXECUTE_READ ||
+                prot == PAGE_EXECUTE_READWRITE ||
+                prot == PAGE_EXECUTE_WRITECOPY);
+    }
 
+    bool IsValidPlausibleFloat(float v) {
+        if (!std::isfinite(v)) return false;
+        float av = std::fabs(v);
+        // Filter out tiny denormals/noise and extreme garbage floats; adjust bounds as needed
+        if (v != 0.0f && (av < 1e-6f || av > 1e7f)) return false;
+        return true;
+    } //\ IsValidPlausibleFloat
+
+    std::unordered_map<uintptr_t, float> SnapshotProcessFloats(HANDLE hProcess, SIZE_T stride) {
+        std::unordered_map<uintptr_t, float> snap;
+        if (stride < sizeof(float)) stride = sizeof(float);
+
+        SYSTEM_INFO sysInfo{};
+        GetSystemInfo(&sysInfo);
+
+        uintptr_t addr = reinterpret_cast<uintptr_t>(sysInfo.lpMinimumApplicationAddress);
+        uintptr_t maxAddr = reinterpret_cast<uintptr_t>(sysInfo.lpMaximumApplicationAddress);
+
+        std::vector<unsigned char> buf;
+
+        while (addr < maxAddr) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQueryEx(hProcess, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+                addr += sysInfo.dwPageSize ? sysInfo.dwPageSize : 0x1000;
+                continue;
+            }
+
+            uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            uintptr_t regionSize = mbi.RegionSize;
+            uintptr_t regionEnd = (regionSize > maxAddr - regionStart) ? maxAddr : (regionStart + regionSize);
+
+            if (IsReadableFloatPage(mbi) && regionEnd > regionStart + sizeof(float)) {
+                SIZE_T toRead = static_cast<SIZE_T>(regionEnd - regionStart);
+                if (buf.size() < toRead) {
+                    buf.resize(toRead);
+                }
+
+                SIZE_T bytesRead = 0;
+                if (ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(regionStart), buf.data(), toRead, &bytesRead) &&
+                    bytesRead >= sizeof(float)) {
+
+                    for (SIZE_T off = 0; off + sizeof(float) <= bytesRead; off += stride) {
+                        float val = 0.0f;
+                        std::memcpy(&val, buf.data() + off, sizeof(float));
+                        if (IsValidPlausibleFloat(val)) {
+                            snap[regionStart + off] = val;
+                        }
+                    }
+                }
+            }
+
+            if (regionEnd <= addr) break;
+            addr = regionEnd;
+        }
+
+        return snap;
+    } //\ SnapshotProcessFloats
+
+    bool IsFilterAllRunning() {
+        return g_isFilterAllRunning.load();
+    } //\ FilterAllRunning
+
+    void StopFilterAll() {
+        g_isFilterAllRunning.store(false);
+        JoinFilterAllThreadIfNeeded();
+    } //\ StopFilterAll
+
+    void SetFloatFiltering(bool active) {
+        g_isFloatFiltering = active;
+    } //\ SetFloatFiltering
+
+    bool IsFloatFiltering() {
+        return g_isFloatFiltering;
+    } //\ IsFloatFiltering
+
+    bool StartFilterAll(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs, SIZE_T stride) {
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+
+        if (g_isFilterAllRunning.load()) {
+            return false;
+        }
+
+        // Reclaim any finished prior thread before launching a new one
+        JoinFilterAllThreadIfNeeded();
+
+        g_isFilterAllRunning.store(true);
+        try {
+            g_filterAllThread = std::thread(FilterAllWorker, hProcess, processId, ptyTarget, intervalMs, stride);
+        } catch (...) {
+            g_isFilterAllRunning.store(false);
+            return false;
+        }
+
+        return true;
+    }//\ StartFilterAll
+
+    void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride) {
+        if (intervalMs <= 0) intervalMs = 200;
+        if (stride < sizeof(float)) stride = sizeof(float);
+
+        std::string ptyPath = ptyTarget;
+        if (ptyPath.find("/dev/") != 0) {
+            ptyPath = "/dev/pty" + ptyTarget;
+        }
+
+        std::string shellCmd = "sh -c \"cat > " + ptyPath + "\"";
+        FILE* ptyOut = _popen(shellCmd.c_str(), "wb");
+        if (!ptyOut) {
+            std::cerr << "[-] Failed to open shell stream to '" << ptyPath << "'.\n";
+            g_isFilterAllRunning.store(false);
+            return;
+        }
+
+        using Clock = std::chrono::steady_clock;
+        const FloatHeuristicParams heuristic{};
+        const size_t kBatchSize = 50;
+        const auto kBatchDuration = std::chrono::seconds(10);
+
+        std::vector<std::vector<LiveFloatEntry>> batches;
+        size_t totalCandidates = 0;
+        int tickCount = 0;
+
+        std::cout << "\n[+] Initial full-memory scan -> '" << ptyPath
+                  << "' (batchSize=" << kBatchSize
+                  << ", activeWindow=10s"
+                  << ", maxDist=" << heuristic.maxDistance << "m"
+                  << ", maxSpeed=" << heuristic.maxSpeedMetersPerSec << "m/s"
+                  << ", interval=" << intervalMs << "ms"
+                  << ", stride=" << stride << ")...\n" << std::flush;
+
+        if (g_isFilterAllRunning.load()) {
+            auto scanStart = Clock::now();
+            auto baseline = SnapshotProcessFloats(hProcess, stride);
+
+            std::vector<LiveFloatEntry> currentBatch;
+            currentBatch.reserve(kBatchSize);
+
+            for (const auto& kv : baseline) {
+                if (!g_isFilterAllRunning.load()) break;
+                if (IsValidPlausibleFloat(kv.second) && std::fabs(kv.second) <= heuristic.maxDistance) {
+                    currentBatch.push_back(LiveFloatEntry{
+                        kv.first,
+                        kv.second,
+                        kv.second,
+                        kv.second,
+                        0.0f,
+                        0,
+                        scanStart
+                    });
+                    ++totalCandidates;
+
+                    if (currentBatch.size() == kBatchSize) {
+                        batches.push_back(std::move(currentBatch));
+                        currentBatch.clear();
+                        currentBatch.reserve(kBatchSize);
+                    }
+                }
+            }
+
+            if (!currentBatch.empty()) {
+                batches.push_back(std::move(currentBatch));
+            }
+        }
+
+        std::cout << "[+] Locked onto " << totalCandidates
+                  << " candidate float addresses across " << batches.size()
+                  << " batch(es) of up to " << kBatchSize << ".\n" << std::flush;
+
+        if (batches.empty()) {
+            std::cout << "[-] No candidate floats found within " << heuristic.maxDistance
+                      << "m. Run 'filterall' again to rescan.\n" << std::flush;
+            _pclose(ptyOut);
+            g_isFilterAllRunning.store(false);
+            return;
+        }
+
+        size_t batchIndex = 0;
+        auto activeBatchStart = Clock::now();
+        bool activeBatchHasData = false;
+
+        while (g_isFilterAllRunning.load()) {
+            while (!batches.empty() && batches[batchIndex % batches.size()].empty()) {
+                batches.erase(batches.begin() + static_cast<std::ptrdiff_t>(batchIndex % batches.size()));
+                if (batches.empty()) break;
+                batchIndex %= batches.size();
+                activeBatchHasData = false;
+            }
+
+            if (batches.empty()) {
+                std::cout << "\n[-] All candidate float addresses were filtered out. Run 'filterall' to rescan.\n" << std::flush;
+                break;
+            }
+
+            batchIndex %= batches.size();
+            auto now = Clock::now();
+
+            if (activeBatchHasData && (now - activeBatchStart >= kBatchDuration)) {
+                batchIndex = (batchIndex + 1) % batches.size();
+                activeBatchHasData = false;
+
+                while (!batches.empty() && batches[batchIndex].empty()) {
+                    batches.erase(batches.begin() + static_cast<std::ptrdiff_t>(batchIndex));
+                    if (batches.empty()) break;
+                    batchIndex %= batches.size();
+                }
+
+                if (batches.empty()) {
+                    std::cout << "\n[-] All candidate float addresses were filtered out. Run 'filterall' to rescan.\n" << std::flush;
+                    break;
+                }
+            }
+
+            auto& activeBatch = batches[batchIndex];
+            std::vector<LiveFloatEntry> activeChanging;
+            activeChanging.reserve(activeBatch.size());
+
+            std::vector<LiveFloatEntry> survivingBatch;
+            survivingBatch.reserve(activeBatch.size());
+
+            for (auto& entry : activeBatch) {
+                if (!g_isFilterAllRunning.load()) break;
+
+                float curVal = 0.0f;
+                SIZE_T bytesRead = 0;
+
+                if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(entry.address), &curVal, sizeof(float), &bytesRead) ||
+                    bytesRead != sizeof(float) ||
+                    !IsValidPlausibleFloat(curVal)) {
+                    continue;
+                }
+
+                float delta = std::fabs(curVal - entry.prevValue);
+                entry.currentValue = curVal;
+
+                // Exclude any address with 0 delta from batches
+                if (delta == 0.0f) {
+                    continue;
+                }
+
+                float dt = std::chrono::duration<float>(now - entry.lastSampleTime).count();
+                if (dt <= 0.0001f) {
+                    dt = static_cast<float>(intervalMs) / 1000.0f;
+                }
+
+                float speed = delta / dt;
+                float projectedDistance = entry.totalDistance + delta;
+
+                if (speed > heuristic.maxSpeedMetersPerSec ||
+                    std::fabs(curVal) > heuristic.maxDistance ||
+                    projectedDistance > heuristic.maxDistance) {
+                    continue;
+                }
+
+                entry.lastSampleTime = now;
+                if (delta >= heuristic.minChangeThreshold) {
+                    entry.totalDistance = projectedDistance;
+                    entry.changeCount += 1;
+                    entry.prevValue = curVal;
+                    activeChanging.push_back(entry);
+                }
+
+                survivingBatch.push_back(entry);
+            }
+
+            activeBatch.swap(survivingBatch);
+
+            if (!g_isFilterAllRunning.load()) break;
+
+            ++tickCount;
+
+            bool hasActiveMotion = !activeChanging.empty();
+            if (hasActiveMotion) {
+                if (!activeBatchHasData) {
+                    activeBatchHasData = true;
+                    activeBatchStart = now;
+                }
+
+                if (IsServerConnected()) {
+                    std::ostringstream netStream;
+                    for (const auto& item : activeChanging) {
+                        netStream << "<0x" << std::hex << item.address << std::dec
+                                  << "," << std::fixed << std::setprecision(6) << item.currentValue << ">\n";
+                    }
+                    if (!SendToServer(netStream.str())) {
+                        std::cerr << "\n[-] Lost connection to host server during filterall stream.\n" << std::flush;
+                    }
+                }
+            } else {
+                activeBatchHasData = false;
+            }
+
+            size_t remainingTotal = 0;
+            for (const auto& b : batches) {
+                remainingTotal += b.size();
+            }
+
+            std::ostringstream oss;
+            oss << "\033[2J\033[H";
+            oss << "[+] Batched Float Monitor -> " << ptyPath
+                << " | PID: " << processId
+                << " | Batch: " << (batchIndex + 1) << "/" << batches.size();
+
+            if (hasActiveMotion) {
+                auto elapsedBatchSec = std::chrono::duration_cast<std::chrono::seconds>(now - activeBatchStart).count();
+                long long remainingBatchSec = (10 - elapsedBatchSec > 0) ? (10 - elapsedBatchSec) : 0;
+                oss << " (" << remainingBatchSec << "s left)";
+            } else {
+                oss << " (SCANNING)";
+            }
+
+            oss << " | InBatch: " << activeBatch.size()
+                << " | Changing: " << activeChanging.size()
+                << " | Pool: " << remainingTotal
+                << " | Tick: " << tickCount << "\n";
+            oss << "----------------------------------------------------------------------------\n";
+            oss << "Address            | Current     | DeltaOrigin | PathDist    | Hits\n";
+            oss << "----------------------------------------------------------------------------\n";
+
+            if (activeChanging.empty()) {
+                oss << "(Scanning batches for movement within maxSpeed="
+                    << heuristic.maxSpeedMetersPerSec << "m/s, maxDist="
+                    << heuristic.maxDistance << "m...)\n";
+            } else {
+                for (const auto& item : activeChanging) {
+                    float deltaOrigin = std::fabs(item.currentValue - item.initialValue);
+                    oss << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
+                        << std::dec << std::setfill(' ') << " | "
+                        << std::setw(11) << std::fixed << std::setprecision(4) << item.currentValue << " | "
+                        << std::setw(11) << std::fixed << std::setprecision(4) << deltaOrigin << " | "
+                        << std::setw(11) << std::fixed << std::setprecision(4) << item.totalDistance << " | "
+                        << std::setw(4) << item.changeCount << "\n";
+                }
+            }
+            oss << "----------------------------------------------------------------------------\n";
+
+            std::string outStr = oss.str();
+            if (fwrite(outStr.data(), 1, outStr.size(), ptyOut) == 0 || fflush(ptyOut) != 0) {
+                std::cerr << "\n[-] Lost connection to '" << ptyPath << "' (terminal closed).\n";
+                break;
+            }
+
+            if (!hasActiveMotion && !batches.empty()) {
+                batchIndex = (batchIndex + 1) % batches.size();
+            }
+
+            int slept = 0;
+            while (g_isFilterAllRunning.load() && slept < intervalMs) {
+                int chunk = (intervalMs - slept < 50) ? (intervalMs - slept) : 50;
+                Sleep(chunk);
+                slept += chunk;
+            }
+        }
+
+        _pclose(ptyOut);
+        g_isFilterAllRunning.store(false);
+        std::cout << "\n[+] Batched float monitor on '" << ptyPath << "' stopped.\n" << std::flush;
+    } //\ FilterAllWorker
 
 } //\ ProcessHelper

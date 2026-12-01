@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <cstddef>
 
 namespace ProcessHelper {
     HANDLE OpenProcessRead(DWORD processId);
@@ -23,4 +24,11 @@ namespace ProcessHelper {
     bool StartCustomPipe(const std::string& pipeName);
     bool StartFloatScan(HANDLE hProcess, DWORD processId, float minVal, float maxVal, const std::string& outFile = "", SIZE_T stride = sizeof(float));
     void StopFloatScan();
+    bool StartFilterAll(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs, SIZE_T stride);
+    void StopFilterAll();
+    bool IsFilterAllRunning();
+    bool IsFloatFiltering();
+    void SetFloatFiltering(bool active);
+    void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride);
+
 }

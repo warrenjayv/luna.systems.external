@@ -27,6 +27,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " stopmonitor                                   - Stop the floating register monitor\n"
               << " floats <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Monitor a memory range for float values and log to file\n"
               << " filter <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Filter a memory range for float values and log to file\n"
+              << " filterall <pty target> [interval_ms] [stride] \n  - Continuously filter the entire process memory for float values and log to file\n"
               << " stopfloats                                    - Stop the float range monitor\n"
               << " stopfilter                                    - Stop the float filter\n"
               << " scanfloat <min_float> <max_float> [output_file] [stride] \n  - Scan entire user-space memory for floats in range\n"
@@ -573,6 +574,58 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             // and prints a status or error line directly.
             SendTestSamples(count);
         } //\ test
+        else if (cmd == "filterall") {
+            if (args.empty()) {
+                std::cout << "[-] Usage: filterall <pty target> [interval_ms] [stride]\n";
+                std::cout << "    Example: filterall pty1 150 4\n";
+                continue;
+            }
+
+            if (ProcessHelper::IsFilterAllRunning()) {
+                std::cout << "[-] filterall is already running. Run 'stopfilter' first.\n";
+                continue;
+            }
+
+            if (ProcessHelper::IsFloatFiltering()) {
+                std::cout << "[-] Range float filter is already running. Run 'stopfilter' first.\n";
+                continue;
+            }
+
+            std::string ptyTarget = args[0];
+            int intervalMs = 200;
+            SIZE_T stride = sizeof(float);
+
+            try {
+                if (args.size() >= 2) {
+                    size_t idx = 0;
+                    intervalMs = std::stoi(args[1], &idx);
+                    if (idx != args[1].size() || intervalMs <= 0) {
+                        std::cout << "[-] Invalid interval_ms: '" << args[1] << "'.\n";
+                        continue;
+                    }
+                }
+                if (args.size() >= 3) {
+                    size_t idx = 0;
+                    stride = static_cast<SIZE_T>(std::stoull(args[2], &idx, 0));
+                    if (idx != args[2].size() || stride < sizeof(float)) {
+                        std::cout << "[-] Invalid stride (must be at least 4 bytes): '" << args[2] << "'.\n";
+                        continue;
+                    }
+                }
+            } catch (...) {
+                std::cout << "[-] Invalid interval_ms or stride value.\n";
+                continue;
+            }
+
+            if (!ProcessHelper::StartFilterAll(hProcess, targetPid, ptyTarget, intervalMs, stride)) {
+                std::cout << "[-] Failed to start filterall worker.\n";
+            }
+        }
+        else if (cmd == "stopfilter" || cmd == "stopfilterall") {
+            ProcessHelper::SetFloatFiltering(false);
+            ProcessHelper::StopFilterAll();
+            std::cout << "[+] Filter stop requested.\n" << std::flush;
+        } 
         else {
             std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";
         }
