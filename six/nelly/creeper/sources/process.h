@@ -1,12 +1,12 @@
 #pragma once
 #include <windows.h>
 #include <string>
-#include <cstddef>
-#include <cstdint>
 #include <string>
 #include <vector>
+#include <chrono>
 
 namespace ProcessHelper {
+
     HANDLE OpenProcessRead(DWORD processId);
     void CloseHandleNative(HANDLE hHandle);
     uintptr_t GetProcessBaseAddress(HANDLE hProcess);
@@ -44,4 +44,5 @@ namespace ProcessHelper {
     void StopBatchSender();
     void ClearBatchSenderData();
     bool IsBatchSenderRunning();
+    
 }

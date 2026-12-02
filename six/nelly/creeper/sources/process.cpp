@@ -123,6 +123,12 @@ std::mutex g_batchSenderMutex;
 std::thread g_batchSenderThread;
 std::atomic<bool> g_isBatchSenderRunning{false};
 std::vector<std::vector<LiveFloatEntry>> g_allocatedServerBatches;
+std::vector<LiveFloatEntry> g_cachedBatchEntries;
+std::mutex g_cachedBatchMutex;
+std::mutex g_batchLifecycleMutex;
+std::string g_activeBatchPtyTarget;
+std::mutex g_batchPtyMutex;
+std::atomic<int> g_batchIntervalMs{200};
 
 void JoinBatchSenderIfNeeded() {
     if (g_batchSenderThread.joinable()) {
@@ -141,6 +147,14 @@ void JoinFilterAllThreadIfNeeded() {
         g_filterAllThread.join();
     }
 } //\ JoinFilterAllThreadIfNeeded
+
+size_t GetFilterAllBatchCount() {
+    std::lock_guard<std::mutex> lock(g_filterAllBatchMutex);
+    if (!g_isFilterAllRunning.load() || g_activeFilterAllBatches == nullptr) {
+        return 0;
+    }
+    return g_activeFilterAllBatches->size();
+}//\ GetFilterAllBatchCount
 
 struct ActivePipe {
     HANDLE hPipe = INVALID_HANDLE_VALUE;
@@ -1722,7 +1736,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
         return true;
     }//\ StartFilterAll
 
- void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride) {
+    void FilterAllWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs, SIZE_T stride) {
         if (intervalMs <= 0) intervalMs = 200;
         if (stride < sizeof(float)) stride = sizeof(float);
 
@@ -1839,7 +1853,12 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
 
             {
                 std::lock_guard<std::mutex> lock(g_filterAllBatchMutex);
-                g_lastFilterAllSnapshot = std::move(snap2);
+                g_lastFilterAllSnapshot.clear();
+                for (const auto& batch : batches) {
+                    for (const auto& entry : batch) {
+                        g_lastFilterAllSnapshot[entry.address] = entry.currentValue;
+                    }
+                }
                 g_lastFilterAllStride = stride;
                 g_activeFilterAllBatches = &batches;
             }
@@ -2368,54 +2387,62 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
         std::cout << "\n[+] User batch monitor on '" << ptyPath << "' stopped.\n" << std::flush;
     } //\ BatchWorker
 
-    bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs, const std::vector<uintptr_t>& addresses) {
-        if (!hProcess || hProcess == INVALID_HANDLE_VALUE || addresses.empty()) {
-            return false;
+bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs, const std::vector<uintptr_t>& addresses) {
+    if (!hProcess || hProcess == INVALID_HANDLE_VALUE || addresses.empty()) {
+        return false;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    std::vector<LiveFloatEntry> newBatch;
+    newBatch.reserve(addresses.size());
+
+    for (uintptr_t addr : addresses) {
+        float val = 0.0f;
+        SIZE_T bytesRead = 0;
+        if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(addr), &val, sizeof(float), &bytesRead) ||
+            bytesRead != sizeof(float)) {
+            continue;
         }
+        newBatch.push_back(LiveFloatEntry{
+            addr,
+            val,
+            val,
+            val,
+            0.0f,
+            0,
+            now
+        });
+    }
 
-        auto now = std::chrono::steady_clock::now();
-        std::vector<LiveFloatEntry> newBatch;
-        newBatch.reserve(addresses.size());
+    if (newBatch.empty()) {
+        return false;
+    }
 
-        for (uintptr_t addr : addresses) {
-            float val = 0.0f;
-            SIZE_T bytesRead = 0;
-            ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(addr), &val, sizeof(float), &bytesRead);
-            newBatch.push_back(LiveFloatEntry{
-                addr,
-                val,
-                val,
-                val,
-                0.0f,
-                0,
-                now
-            });
-        }
+    size_t batchNumber = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_userBatchMutex);
+        g_userBatches.push_back(std::move(newBatch));
+        batchNumber = g_userBatches.size();
+    }
 
-        size_t batchNumber = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_userBatchMutex);
-            g_userBatches.push_back(std::move(newBatch));
-            batchNumber = g_userBatches.size();
-        }
+    std::cout << "[+] Added user batch #" << batchNumber << " (" << addresses.size() << " address(es)).\n";
 
-        std::cout << "[+] Added user batch #" << batchNumber << " (" << addresses.size() << " address(es)).\n";
-
-        if (g_isBatchRunning.load()) {
-            return true;
-        }
-
-        JoinBatchThreadIfNeeded();
-        g_isBatchRunning.store(true);
-        try {
-            g_batchThread = std::thread(BatchWorker, hProcess, processId, ptyTarget, intervalMs);
-        } catch (...) {
-            g_isBatchRunning.store(false);
-            return false;
-        }
-
+    std::lock_guard<std::mutex> lifeLock(g_batchLifecycleMutex);
+    if (g_isBatchRunning.load()) {
         return true;
-    } //\ StartBatchMonitor
+    }
+
+    JoinBatchThreadIfNeeded();
+    g_isBatchRunning.store(true);
+    try {
+        g_batchThread = std::thread(BatchWorker, hProcess, processId, ptyTarget, intervalMs);
+    } catch (...) {
+        g_isBatchRunning.store(false);
+        return false;
+    }
+
+    return true;
+} //\ StartBatchMonitor
 
     void StopBatchMonitor() {
         g_isBatchRunning.store(false);
@@ -2438,20 +2465,31 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
     size_t GetFilterAllBatchCount() {
         std::lock_guard<std::mutex> lock(g_filterAllBatchMutex);
         return g_publishedFilterAllBatches.size();
-    }
+    } //\ GetFilterAllBatchCount
 
-    void BatchSenderWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs) {
-        if (intervalMs <= 0) intervalMs = 200;
+    void SetActiveBatchTarget(const std::string& ptyTarget, int intervalMs) {
+            std::string ptyPath = ptyTarget;
+            if (ptyPath.find("/dev/") != 0) {
+                ptyPath = "/dev/pty" + ptyPath;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_batchPtyMutex);
+                g_activeBatchPtyTarget = ptyPath;
+            }
+            g_batchIntervalMs.store(intervalMs > 0 ? intervalMs : 200);
+    } //\ SetActiveBatchTarget
 
-        std::string ptyPath = ptyTarget;
-        if (ptyPath.find("/dev/") != 0) {
-            ptyPath = "/dev/pty" + ptyTarget;
-        }
+    std::string GetActiveBatchTarget() {
+            std::lock_guard<std::mutex> lock(g_batchPtyMutex);
+            return g_activeBatchPtyTarget;
+    } //\ GetActiveBatchTarget
 
-        std::string shellCmd = "sh -c \"cat > " + ptyPath + "\"";
+    void BatchSenderWorker(HANDLE hProcess, DWORD processId) {
+        std::string currentPtyPath = GetActiveBatchTarget();
+        std::string shellCmd = "sh -c \"cat > " + currentPtyPath + "\"";
         FILE* ptyOut = _popen(shellCmd.c_str(), "wb");
         if (!ptyOut) {
-            std::cerr << "[-] Failed to open PTY stream '" << ptyPath << "' for batch sender.\n" << std::flush;
+            std::cerr << "[-] Failed to open PTY stream '" << currentPtyPath << "' for batch sender.\n" << std::flush;
             g_isBatchSenderRunning.store(false);
             return;
         }
@@ -2461,15 +2499,29 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
         int tickCount = 0;
 
         while (g_isBatchSenderRunning.load()) {
+            std::string desiredPty = GetActiveBatchTarget();
+            if (!desiredPty.empty() && desiredPty != currentPtyPath) {
+                _pclose(ptyOut);
+                currentPtyPath = desiredPty;
+                std::string reopenCmd = "sh -c \"cat > " + currentPtyPath + "\"";
+                ptyOut = _popen(reopenCmd.c_str(), "wb");
+                if (!ptyOut) {
+                    std::cerr << "[-] Failed to switch PTY stream to '" << currentPtyPath << "'.\n" << std::flush;
+                    break;
+                }
+            }
+
             auto now = Clock::now();
             std::vector<LiveFloatEntry> workingBatch;
             size_t batchCount = 0;
 
             {
                 std::lock_guard<std::mutex> lock(g_batchSenderMutex);
-                while (!g_allocatedServerBatches.empty() && g_allocatedServerBatches[activeIdx % g_allocatedServerBatches.size()].empty()) {
+                while (!g_allocatedServerBatches.empty() &&
+                    g_allocatedServerBatches[activeIdx % g_allocatedServerBatches.size()].empty()) {
                     g_allocatedServerBatches.erase(
-                        g_allocatedServerBatches.begin() + static_cast<std::ptrdiff_t>(activeIdx % g_allocatedServerBatches.size()));
+                        g_allocatedServerBatches.begin() +
+                        static_cast<std::ptrdiff_t>(activeIdx % g_allocatedServerBatches.size()));
                     if (g_allocatedServerBatches.empty()) break;
                     activeIdx %= g_allocatedServerBatches.size();
                 }
@@ -2489,28 +2541,32 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
             nextBatch.reserve(workingBatch.size());
 
             std::ostringstream netStream;
+            size_t changedCount = 0;
+
             for (auto& entry : workingBatch) {
                 if (!g_isBatchSenderRunning.load()) break;
 
                 float curVal = 0.0f;
                 SIZE_T bytesRead = 0;
-                if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(entry.address), &curVal, sizeof(float), &bytesRead) ||
-                    bytesRead != sizeof(float) ||
-                    !IsValidPlausibleFloat(curVal)) {
-                    continue;
-                }
+                BOOL ok = ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(entry.address), &curVal, sizeof(float), &bytesRead) &&
+                        bytesRead == sizeof(float) &&
+                        IsValidPlausibleFloat(curVal);
 
-                float delta = std::fabs(curVal - entry.prevValue);
-                entry.currentValue = curVal;
-                entry.lastSampleTime = now;
-                if (delta > 0.0f) {
-                    entry.totalDistance += delta;
-                    entry.changeCount += 1;
-                    entry.prevValue = curVal;
-                }
+                if (ok) {
+                    float delta = std::fabs(curVal - entry.prevValue);
+                    entry.currentValue = curVal;
+                    entry.lastSampleTime = now;
 
-                netStream << "<0x" << std::hex << entry.address << std::dec
-                          << "," << std::fixed << std::setprecision(6) << entry.currentValue << ">\n";
+                    if (delta > 0.0f) {
+                        entry.totalDistance += delta;
+                        entry.changeCount += 1;
+                        entry.prevValue = curVal;
+                        ++changedCount;
+
+                        netStream << "<0x" << std::hex << entry.address << std::dec
+                                << "," << std::fixed << std::setprecision(6) << entry.currentValue << ">\n";
+                    }
+                }
 
                 nextBatch.push_back(entry);
             }
@@ -2518,7 +2574,7 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
             {
                 std::lock_guard<std::mutex> lock(g_batchSenderMutex);
                 if (!g_allocatedServerBatches.empty() && activeIdx < g_allocatedServerBatches.size()) {
-                    g_allocatedServerBatches[activeIdx] = nextBatch;
+                    g_allocatedServerBatches[activeIdx] = std::move(nextBatch);
                 }
             }
 
@@ -2526,7 +2582,7 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
 
             ++tickCount;
 
-            if (IsServerConnected() && !nextBatch.empty()) {
+            if (IsServerConnected() && changedCount > 0) {
                 if (!SendToServer(netStream.str())) {
                     std::cerr << "\n[-] Failed sending batch data to server.\n" << std::flush;
                 }
@@ -2534,16 +2590,17 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
 
             std::ostringstream oss;
             oss << "\033[2J\033[H";
-            oss << "[+] Server Batch Sender -> " << ptyPath
+            oss << "[+] Server Batch Sender -> " << currentPtyPath
                 << " | PID: " << processId
                 << " | Slot: " << (activeIdx + 1) << "/" << batchCount
-                << " | Addrs: " << nextBatch.size()
+                << " | Addrs: " << workingBatch.size()
+                << " | Changed: " << changedCount
                 << " | Tick: " << tickCount << "\n";
             oss << "----------------------------------------------------------------------------\n";
             oss << "Address            | FloatValue  | DeltaOrigin | PathDist    | Hits\n";
             oss << "----------------------------------------------------------------------------\n";
 
-            for (const auto& item : nextBatch) {
+            for (const auto& item : workingBatch) {
                 float deltaOrigin = std::fabs(item.currentValue - item.initialValue);
                 oss << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
                     << std::dec << std::setfill(' ') << " | "
@@ -2556,7 +2613,7 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
 
             std::string outStr = oss.str();
             if (fwrite(outStr.data(), 1, outStr.size(), ptyOut) == 0 || fflush(ptyOut) != 0) {
-                std::cerr << "\n[-] Lost PTY '" << ptyPath << "' in batch sender.\n" << std::flush;
+                std::cerr << "\n[-] Lost PTY '" << currentPtyPath << "' in batch sender.\n" << std::flush;
                 break;
             }
 
@@ -2564,6 +2621,8 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
                 activeIdx = (activeIdx + 1) % batchCount;
             }
 
+            int intervalMs = g_batchIntervalMs.load();
+            if (intervalMs <= 0) intervalMs = 200;
             int slept = 0;
             while (g_isBatchSenderRunning.load() && slept < intervalMs) {
                 int chunk = (intervalMs - slept < 50) ? (intervalMs - slept) : 50;
@@ -2572,11 +2631,13 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
             }
         }
 
-        _pclose(ptyOut);
+        if (ptyOut) {
+            _pclose(ptyOut);
+        }
         g_isBatchSenderRunning.store(false);
-        std::cout << "\n[+] Batch sender on '" << ptyPath << "' stopped.\n" << std::flush;
-    }
-
+        std::cout << "\n[+] Batch sender on '" << currentPtyPath << "' stopped.\n" << std::flush;
+    } //\ BatchSenderWorker
+        
     bool StartBatchSender(HANDLE hProcess, DWORD processId, size_t batchNumberOneBased, const std::string& ptyTarget, int intervalMs) {
         if (!hProcess || hProcess == INVALID_HANDLE_VALUE || batchNumberOneBased == 0) {
             return false;
@@ -2611,17 +2672,21 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
             slotCount = g_allocatedServerBatches.size();
         }
 
+        SetActiveBatchTarget(ptyTarget, intervalMs);
+
         std::cout << "[+] Allocated filterall batch #" << batchNumberOneBased
                   << " into server batch slot #" << slotCount << " -> PTY '" << ptyTarget << "'.\n";
 
+        std::lock_guard<std::mutex> lifeLock(g_batchLifecycleMutex);
         if (g_isBatchSenderRunning.load()) {
             return true;
         }
 
         JoinBatchSenderIfNeeded();
+
         g_isBatchSenderRunning.store(true);
         try {
-            g_batchSenderThread = std::thread(BatchSenderWorker, hProcess, processId, ptyTarget, intervalMs);
+            g_batchSenderThread = std::thread(BatchSenderWorker, hProcess, processId);
         } catch (...) {
             g_isBatchSenderRunning.store(false);
             return false;
@@ -2631,6 +2696,7 @@ void BatchWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int in
     } //\ StartBatchSender
 
     void StopBatchSender() {
+        std::lock_guard<std::mutex> lifeLock(g_batchLifecycleMutex);
         g_isBatchSenderRunning.store(false);
         JoinBatchSenderIfNeeded();
     } //\ StopBatchSender

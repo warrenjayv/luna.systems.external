@@ -39,7 +39,9 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " getrange <key>                                - Retrieve a saved address range by key\n"
               << " findreg <hex_address_or_key>                  - Find register offsets pointing to a specific address\n"
               << " ptr <hex_address_or_key>                      - Scan for static pointers pointing to a specific address\n"
-              << "batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
+              << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
+              << " stopbatch                                     - Stop the batch sender\n"
+              << " batchclear                                    - Clear all saved batches from memory\n"
               << " exit                                          - Close handle and exit session\n\n";
 }
 
@@ -682,6 +684,7 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             if (args.size() >= 3) {
                 try {
                     intervalMs = std::stoi(args[2]);
+                    if (intervalMs <= 0) intervalMs = 200;
                 } catch (...) {
                     std::cout << "[-] Invalid interval_ms: '" << args[2] << "'.\n";
                     continue;
@@ -702,9 +705,12 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
                 std::cout << "[-] Failed to start batch sender for batch #" << batchNum << ".\n";
             }
         }
+        else if (cmd == "batchstop") {
+            ProcessHelper::StopBatchSender();
+        }
         else if (cmd == "batchclear") {
             ProcessHelper::ClearBatchSenderData();
-        }
+        } 
         else {
             std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";
         }
