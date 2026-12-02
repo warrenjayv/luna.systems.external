@@ -1861,6 +1861,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
                 }
                 g_lastFilterAllStride = stride;
                 g_activeFilterAllBatches = &batches;
+                g_activeFilterAllBatches = &g_publishedFilterAllBatches;
             }
         }
 
@@ -1872,6 +1873,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
             {
                 std::lock_guard<std::mutex> lock(g_filterAllBatchMutex);
                 g_activeFilterAllBatches = nullptr;
+                g_publishedFilterAllBatches.clear();
             }
             std::cout << "[-] No changing floats caught during seed scan. Move in target and run 'filterall' or 'refilter'.\n" << std::flush;
             JoinRefilterThreadIfNeeded();
