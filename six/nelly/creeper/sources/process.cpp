@@ -1860,7 +1860,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
                     }
                 }
                 g_lastFilterAllStride = stride;
-                g_activeFilterAllBatches = &batches;
+                g_publishedFilterAllBatches = batches;
                 g_activeFilterAllBatches = &g_publishedFilterAllBatches;
             }
         }
