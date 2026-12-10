@@ -1,6 +1,6 @@
+#include "network.h"
 #include "process.h"
 #include "resolver.h"
-#include "network.h"
 
 #include <windows.h>
 #include <winternl.h>
@@ -129,6 +129,7 @@ std::mutex g_batchLifecycleMutex;
 std::string g_activeBatchPtyTarget;
 std::mutex g_batchPtyMutex;
 std::atomic<int> g_batchIntervalMs{200};
+std::atomic<int> g_selectedServerSlotOneBased{0};
 
 void JoinBatchSenderIfNeeded() {
     if (g_batchSenderThread.joinable()) {
@@ -2518,21 +2519,28 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             size_t batchCount = 0;
 
             {
-                std::lock_guard<std::mutex> lock(g_batchSenderMutex);
-                while (!g_allocatedServerBatches.empty() &&
-                    g_allocatedServerBatches[activeIdx % g_allocatedServerBatches.size()].empty()) {
-                    g_allocatedServerBatches.erase(
-                        g_allocatedServerBatches.begin() +
-                        static_cast<std::ptrdiff_t>(activeIdx % g_allocatedServerBatches.size()));
-                    if (g_allocatedServerBatches.empty()) break;
-                    activeIdx %= g_allocatedServerBatches.size();
+            std::lock_guard<std::mutex> lock(g_batchSenderMutex);
+            while (!g_allocatedServerBatches.empty() &&
+                   g_allocatedServerBatches.back().empty()) {
+                g_allocatedServerBatches.pop_back();
+            }
+
+            batchCount = g_allocatedServerBatches.size();
+            if (batchCount > 0) {
+                int pinnedSlot = g_selectedServerSlotOneBased.load();
+                if (pinnedSlot >= 1 && static_cast<size_t>(pinnedSlot) <= batchCount) {
+                    activeIdx = static_cast<size_t>(pinnedSlot) - 1;
+                } else {
+                    // Default to the last (most recently added) slot
+                    activeIdx = batchCount - 1;
+                    g_selectedServerSlotOneBased.store(0);
                 }
 
-                if (!g_allocatedServerBatches.empty()) {
-                    activeIdx %= g_allocatedServerBatches.size();
-                    workingBatch = g_allocatedServerBatches[activeIdx];
-                    batchCount = g_allocatedServerBatches.size();
+                if (g_allocatedServerBatches[activeIdx].empty()) {
+                    activeIdx = batchCount - 1;
                 }
+                workingBatch = g_allocatedServerBatches[activeIdx];
+            }
             }
 
             if (batchCount == 0) {
@@ -2674,6 +2682,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             slotCount = g_allocatedServerBatches.size();
         }
 
+        g_selectedServerSlotOneBased.store(0);
         SetActiveBatchTarget(ptyTarget, intervalMs);
 
         std::cout << "[+] Allocated filterall batch #" << batchNumberOneBased
@@ -2715,5 +2724,21 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     bool IsBatchSenderRunning() {
         return g_isBatchSenderRunning.load();
     } //\  IsBatchSenderRunning
+
+    bool SetBatchSenderSlot(size_t slotOneBased, size_t* outTotalSlots) {
+        std::lock_guard<std::mutex> lock(g_batchSenderMutex);
+        size_t total = g_allocatedServerBatches.size();
+        if (outTotalSlots) {
+            *outTotalSlots = total;
+        }
+        if (total == 0) {
+            return false;
+        }
+        if (slotOneBased > total) {
+            return false;
+        }
+        g_selectedServerSlotOneBased.store(static_cast<int>(slotOneBased));
+        return true;
+    } //\ SetBatchSenderSlot
 
 } //\ ProcessHelper

@@ -710,9 +710,45 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
         }
         else if (cmd == "batchclear") {
             ProcessHelper::ClearBatchSenderData();
-        } 
-        else {
-            std::cout << "[-] Unknown command: " << cmd << ". Type 'help' for options.\n";
+        } else if (cmd == "slot") {
+            std::istringstream slotStream(line);
+            std::string verb, arg;
+            if (!(slotStream >> verb >> arg)) {
+                std::cout << "Usage: slot <1..N | latest>\n";
+                continue;
+            }
+
+            size_t totalSlots = 0;
+            if (arg == "latest" || arg == "last" || arg == "0") {
+                if (!ProcessHelper::SetBatchSenderSlot(0, &totalSlots)) {
+                    std::cout << "[-] No active server batch slots available.\n";
+                } else {
+                    std::cout << "[+] Switched batch view to latest slot (#" << totalSlots << " of " << totalSlots << ").\n";
+                }
+            } else {
+                size_t targetSlot = 0;
+                try {
+                    targetSlot = static_cast<size_t>(std::stoull(arg));
+                } catch (...) {
+                    std::cout << "[-] Invalid slot number: " << arg << "\n";
+                    continue;
+                }
+
+                if (targetSlot == 0) {
+                    std::cout << "[-] Slot index is 1-based (use 1..N or 'latest').\n";
+                    continue;
+                }
+
+                if (!ProcessHelper::SetBatchSenderSlot(targetSlot, &totalSlots)) {
+                    if (totalSlots == 0) {
+                        std::cout << "[-] No active server batch slots available.\n";
+                    } else {
+                        std::cout << "[-] Slot #" << targetSlot << " out of range (1.." << totalSlots << ").\n";
+                    }
+                } else {
+                    std::cout << "[+] Switched batch view to slot #" << targetSlot << " of " << totalSlots << ".\n";
+                }
+            }
         }
     } // End of interactive shell loop
 

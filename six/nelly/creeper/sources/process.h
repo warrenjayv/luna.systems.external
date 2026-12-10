@@ -41,6 +41,7 @@ namespace ProcessHelper {
     void ClearUserBatches();
     size_t GetFilterAllBatchCount();
     bool StartBatchSender(HANDLE hProcess, DWORD processId, size_t batchNumberOneBased, const std::string& ptyTarget, int intervalMs = 200);
+    bool SetBatchSenderSlot(size_t slotOneBased, size_t* outTotalSlots = nullptr);
     void StopBatchSender();
     void ClearBatchSenderData();
     bool IsBatchSenderRunning();
