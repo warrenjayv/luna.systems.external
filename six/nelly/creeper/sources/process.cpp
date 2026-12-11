@@ -2517,30 +2517,32 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             auto now = Clock::now();
             std::vector<LiveFloatEntry> workingBatch;
             size_t batchCount = 0;
+            bool hasSelectedSlot = false;
 
             {
-            std::lock_guard<std::mutex> lock(g_batchSenderMutex);
-            while (!g_allocatedServerBatches.empty() &&
-                   g_allocatedServerBatches.back().empty()) {
-                g_allocatedServerBatches.pop_back();
-            }
-
-            batchCount = g_allocatedServerBatches.size();
-            if (batchCount > 0) {
-                int pinnedSlot = g_selectedServerSlotOneBased.load();
-                if (pinnedSlot >= 1 && static_cast<size_t>(pinnedSlot) <= batchCount) {
-                    activeIdx = static_cast<size_t>(pinnedSlot) - 1;
-                } else {
-                    // Default to the last (most recently added) slot
-                    activeIdx = batchCount - 1;
-                    g_selectedServerSlotOneBased.store(0);
+                std::lock_guard<std::mutex> lock(g_batchSenderMutex);
+                while (!g_allocatedServerBatches.empty() &&
+                       g_allocatedServerBatches.back().empty()) {
+                    g_allocatedServerBatches.pop_back();
                 }
 
-                if (g_allocatedServerBatches[activeIdx].empty()) {
-                    activeIdx = batchCount - 1;
+                batchCount = g_allocatedServerBatches.size();
+                if (batchCount > 0) {
+                    int pinnedSlot = g_selectedServerSlotOneBased.load();
+                    if (pinnedSlot >= 1 && static_cast<size_t>(pinnedSlot) <= batchCount) {
+                        activeIdx = static_cast<size_t>(pinnedSlot) - 1;
+                        hasSelectedSlot = true;
+                    } else {
+                        activeIdx = batchCount - 1;
+                        hasSelectedSlot = false;
+                    }
+
+                    if (g_allocatedServerBatches[activeIdx].empty()) {
+                        activeIdx = batchCount - 1;
+                        hasSelectedSlot = false;
+                    }
+                    workingBatch = g_allocatedServerBatches[activeIdx];
                 }
-                workingBatch = g_allocatedServerBatches[activeIdx];
-            }
             }
 
             if (batchCount == 0) {
@@ -2559,8 +2561,8 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 float curVal = 0.0f;
                 SIZE_T bytesRead = 0;
                 BOOL ok = ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(entry.address), &curVal, sizeof(float), &bytesRead) &&
-                        bytesRead == sizeof(float) &&
-                        IsValidPlausibleFloat(curVal);
+                          bytesRead == sizeof(float) &&
+                          IsValidPlausibleFloat(curVal);
 
                 if (ok) {
                     float delta = std::fabs(curVal - entry.prevValue);
@@ -2574,7 +2576,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                         ++changedCount;
 
                         netStream << "<0x" << std::hex << entry.address << std::dec
-                                << "," << std::fixed << std::setprecision(6) << entry.currentValue << ">\n";
+                                  << "," << std::fixed << std::setprecision(6) << entry.currentValue << ">\n";
                     }
                 }
 
@@ -2592,7 +2594,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
             ++tickCount;
 
-            if (IsServerConnected() && changedCount > 0) {
+            if (hasSelectedSlot && IsServerConnected() && changedCount > 0) {
                 if (!SendToServer(netStream.str())) {
                     std::cerr << "\n[-] Failed sending batch data to server.\n" << std::flush;
                 }
@@ -2603,6 +2605,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             oss << "[+] Server Batch Sender -> " << currentPtyPath
                 << " | PID: " << processId
                 << " | Slot: " << (activeIdx + 1) << "/" << batchCount
+                << " | Mode: " << (hasSelectedSlot ? "LOCKED" : "UNSELECTED")
                 << " | Addrs: " << workingBatch.size()
                 << " | Changed: " << changedCount
                 << " | Tick: " << tickCount << "\n";
@@ -2627,10 +2630,6 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 break;
             }
 
-            if (batchCount > 1) {
-                activeIdx = (activeIdx + 1) % batchCount;
-            }
-
             int intervalMs = g_batchIntervalMs.load();
             if (intervalMs <= 0) intervalMs = 200;
             int slept = 0;
@@ -2647,7 +2646,8 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         g_isBatchSenderRunning.store(false);
         std::cout << "\n[+] Batch sender on '" << currentPtyPath << "' stopped.\n" << std::flush;
     } //\ BatchSenderWorker
-        
+
+
     bool StartBatchSender(HANDLE hProcess, DWORD processId, size_t batchNumberOneBased, const std::string& ptyTarget, int intervalMs) {
         if (!hProcess || hProcess == INVALID_HANDLE_VALUE || batchNumberOneBased == 0) {
             return false;

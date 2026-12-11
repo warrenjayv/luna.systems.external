@@ -39,6 +39,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " getrange <key>                                - Retrieve a saved address range by key\n"
               << " findreg <hex_address_or_key>                  - Find register offsets pointing to a specific address\n"
               << " ptr <hex_address_or_key>                      - Scan for static pointers pointing to a specific address\n"
+              << " slot <slot_number> <pty_target> [interval_ms] - Start sending a saved slot of addresses to the PTY target\n"
               << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
               << " stopbatch                                     - Stop the batch sender\n"
               << " batchclear                                    - Clear all saved batches from memory\n"
