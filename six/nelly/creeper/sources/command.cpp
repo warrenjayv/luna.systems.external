@@ -43,6 +43,8 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
               << " stopbatch                                     - Stop the batch sender\n"
               << " batchclear                                    - Clear all saved batches from memory\n"
+              << " recall                                        - Start the recall float monitor\n"
+              << " stoprecall                                    - Stop the recall float monitor\n"
               << " exit                                          - Close handle and exit session\n\n";
 }
 
@@ -772,27 +774,73 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
                     std::cout << "[-] Failed to record key '" << args[0] << "'.\n";
                 }
             } else if (cmd == "recall") {
-                if (args.empty()) {
-                    std::cout << "[-] Usage: recall <hex_key>\n";
+                if (args.size() < 2) {
+                    std::cout << "[-] Usage: recall <hex_key> <pty_target> [interval_ms]\n"
+                              << "    Example: recall 0xa96c pty1 100\n";
                     continue;
                 }
 
-                auto rec = Conjure::Recall(hProcess, args[0]);
-                if (!rec.has_value()) {
-                    std::cout << "[-] No saved record found for key '" << args[0] << "'.\n";
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
+
+                std::string keyArg = args[0];
+                std::string ptyTarget = args[1];
+                if (ptyTarget.find("/dev/") != 0) {
+                    ptyTarget = "/dev/pty" + ptyTarget;
+                }
+
+                int intervalMs = 100;
+                if (args.size() >= 3) {
+                    try {
+                        size_t idx = 0;
+                        intervalMs = std::stoi(args[2], &idx);
+                        if (idx != args[2].size() || intervalMs < 10) {
+                            std::cout << "[-] Invalid interval_ms (minimum 10 ms): '" << args[2] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
+                        std::cout << "[-] Invalid interval_ms: '" << args[2] << "'.\n";
+                        continue;
+                    }
+                }
+
+                auto rec = Conjure::Recall(hProcess, keyArg);
+                if (!rec.has_value() || rec->targetAddress == 0) {
+                    std::cout << "[-] No valid recalled address found for key '" << keyArg << "'.\n";
                     continue;
                 }
 
                 std::cout << "[+] Recalled [" << rec->hexKey << "] -> Live Addr: 0x"
-                        << std::hex << rec->targetAddress << std::dec;
+                          << std::hex << rec->targetAddress << std::dec;
                 if (rec->hasStaticChain) {
                     std::cout << " (" << rec->moduleName << "+0x" << std::hex << rec->moduleOffset
-                            << std::dec << " -> +" << rec->ptrDelta << ")";
+                              << std::dec << ", delta=" << rec->ptrDelta << ")";
                 }
                 std::cout << "\n";
 
+                if (!ProcessHelper::StartRecallFloatMonitor(hProcess, targetPid, rec->targetAddress, ptyTarget, intervalMs)) {
+                    std::cout << "[-] Failed to start recall monitor thread for 0x"
+                              << std::hex << rec->targetAddress << std::dec << ".\n";
+                } else {
+                    std::cout << "[+] Monitoring 0x" << std::hex << rec->targetAddress << std::dec
+                              << " -> " << ptyTarget << " (" << intervalMs << " ms)";
+                    if (IsServerConnected()) {
+                        std::cout << " + remote server stream";
+                    }
+                    std::cout << "\n";
+                }
+            } else if (cmd == "stoprecallfloatmonitor" || cmd == "stoprecall") {
+                if (!ProcessHelper::IsRecallFloatMonitorRunning()) {
+                    std::cout << "[!] Recall float monitor is not currently running.\n";
+                    continue;
+                }
+                ProcessHelper::StopRecallFloatMonitor();
+                std::cout << "[+] Stopped recall float monitor thread.\n" << std::flush;
             }
     } // while true
+    
         // Clean up process handle on exit
         ProcessHelper::CloseHandleNative(hProcess);
         return 0;

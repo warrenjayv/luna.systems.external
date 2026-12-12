@@ -134,6 +134,9 @@ std::string g_activeBatchPtyTarget;
 std::mutex g_batchPtyMutex;
 std::atomic<int> g_batchIntervalMs{200};
 std::atomic<int> g_selectedServerSlotOneBased{0};
+std::atomic<bool> g_isRecallFloatMonitorRunning{false};
+std::thread g_recallFloatMonitorThread;
+std::mutex g_recallFloatMonitorMutex;
 
 void JoinBatchSenderIfNeeded() {
     if (g_batchSenderThread.joinable()) {
@@ -2811,5 +2814,108 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
         return false;
     } //\ FindCandidateByHexKey
+
+    std::string NormalizeRecallPtyPath(const std::string& rawPty) {
+        if (rawPty.rfind("/dev/", 0) == 0) {
+            return rawPty;
+        }
+        if (rawPty.rfind("pty", 0) == 0) {
+            return "/dev/" + rawPty;
+        }
+        return "/dev/pty" + rawPty;
+    } //\ NormalizeRecallPtyPath
+
+    bool StartRecallFloatMonitor(HANDLE hProcess, DWORD /*targetPid*/, uintptr_t targetAddress,
+                                const std::string& ptyTarget, int intervalMs) {
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE || targetAddress == 0) {
+            return false;
+        }
+
+        StopRecallFloatMonitor();
+
+        if (intervalMs < 10) {
+            intervalMs = 10;
+        }
+
+        std::string resolvedPty = NormalizeRecallPtyPath(ptyTarget);
+
+        std::lock_guard<std::mutex> lock(g_recallFloatMonitorMutex);
+        g_isRecallFloatMonitorRunning.store(true);
+        g_recallFloatMonitorThread = std::thread(
+            RecallFloatMonitorWorker,
+            hProcess,
+            targetAddress,
+            resolvedPty,
+            intervalMs
+        );
+        return true;
+    } //\ StartRecallFloatMonitor
+
+    void RecallFloatMonitorWorker(HANDLE hProcess, uintptr_t targetAddress,
+                                 std::string ptyPath, int intervalMs) {
+        while (g_isRecallFloatMonitorRunning.load()) {
+            if (!hProcess || hProcess == INVALID_HANDLE_VALUE || targetAddress == 0) {
+                break;
+            }
+
+            float value = 0.0f;
+            SIZE_T bytesRead = 0;
+            BOOL ok = ReadProcessMemory(
+                hProcess,
+                reinterpret_cast<LPCVOID>(targetAddress),
+                &value,
+                sizeof(float),
+                &bytesRead
+            );
+
+            if (ok && bytesRead == sizeof(float)) {
+                std::ostringstream line;
+                line << "[recall] 0x" << std::hex << std::nouppercase << targetAddress
+                     << std::dec << " | " << std::fixed << std::setprecision(4) << value << "\n";
+
+                // Write to PTY target if openable
+                HANDLE hPty = CreateFileA(
+                    ptyPath.c_str(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr
+                );
+                if (hPty != INVALID_HANDLE_VALUE) {
+                    const std::string& outStr = line.str();
+                    DWORD written = 0;
+                    WriteFile(hPty, outStr.data(), static_cast<DWORD>(outStr.size()), &written, nullptr);
+                    CloseHandle(hPty);
+                }
+
+                // Stream <0xADDR,FLOAT> to connected server if active
+                if (IsServerConnected()) {
+                    std::ostringstream pkt;
+                    pkt << "<0x" << std::hex << std::nouppercase << targetAddress
+                        << "," << std::dec << std::fixed << std::setprecision(6) << value << ">\n";
+                    std::string payload = pkt.str();
+                    SendToServer(payload);
+                }
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
+        }
+
+        g_isRecallFloatMonitorRunning.store(false);
+    } //\ RecallFloatMonitorWorker
+
+    void StopRecallFloatMonitor() {
+        g_isRecallFloatMonitorRunning.store(false);
+        std::lock_guard<std::mutex> lock(g_recallFloatMonitorMutex);
+        if (g_recallFloatMonitorThread.joinable()) {
+            g_recallFloatMonitorThread.join();
+        }
+    } //\ StopRecallFloatMonitor
+
+    bool IsRecallFloatMonitorRunning() {
+        return g_isRecallFloatMonitorRunning.load();
+    } //\ IsRecallFloatMonitorRunning
 
 } //\ ProcessHelper

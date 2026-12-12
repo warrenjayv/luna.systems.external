@@ -46,5 +46,9 @@ namespace ProcessHelper {
     void ClearBatchSenderData();
     bool IsBatchSenderRunning();
     bool FindCandidateByHexKey(const std::string& hexKey, uintptr_t& outAddress, float& outCurrentValue);
+    bool StartRecallFloatMonitor(HANDLE hProcess, DWORD targetPid, uintptr_t targetAddress, const std::string& ptyTarget, int intervalMs);
+    void RecallFloatMonitorWorker(HANDLE hProcess, uintptr_t targetAddress, std::string ptyPath, int intervalMs);
+    void StopRecallFloatMonitor();
+    bool IsRecallFloatMonitorRunning();
     
 }
