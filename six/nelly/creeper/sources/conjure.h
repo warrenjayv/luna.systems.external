@@ -30,6 +30,16 @@ namespace Conjure {
         ptrdiff_t deltaFromTarget; // targetAddress - pointedValue
     }; //\ PointerScanMatch
 
+    struct KeyedAddressRecord {
+        std::string hexKey;          // Unique hex key, e.g. "1f8a9c02"
+        uintptr_t targetAddress = 0; // Captured live float address
+        std::string moduleName;      // Static module name if resolved (e.g. "game.exe")
+        uintptr_t moduleOffset = 0;  // Static offset from module base (pointerAddress - moduleBase)
+        ptrdiff_t ptrDelta = 0;      // targetAddress - pointedValue
+        bool hasStaticChain = false; // True if static pointer + offset was found
+        float lastKnownValue = 0.0f;
+    }; //\ KeyedAddressRecord
+
     // Save or update an address range by key
     bool SaveRange(HANDLE hProcess, const std::string& key, uintptr_t startAddress, uintptr_t endAddress);
 
@@ -45,4 +55,19 @@ namespace Conjure {
     // Saves register match records to config/records
     bool SaveRegisterRecords(const std::string& key, const std::vector<RegisterMatch>& matches);
     bool SavePointerRecords(const std::string& label, uintptr_t targetAddress, const std::vector<PointerScanMatch>& matches);
+
+    // Generate a unique 8-digit hex key for a target address
+    std::string GenerateHexKey(uintptr_t address);
+
+    // Save a keyed address record (with optional static pointer+offset resolution) to config/records/<key>.rec
+    bool Record(HANDLE hProcess,
+                DWORD processId,
+                const std::string& hexKey,
+                uintptr_t targetAddress,
+                float currentValue = 0.0f,
+                bool resolveStaticPointer = true);
+
+    // Load a keyed address record from config/records/<key>.rec and resolve live address if possible
+    std::optional<KeyedAddressRecord> Recall(HANDLE hProcess, const std::string& hexKey);
+    
 }

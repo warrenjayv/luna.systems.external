@@ -712,48 +712,88 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
         else if (cmd == "batchclear") {
             ProcessHelper::ClearBatchSenderData();
         } else if (cmd == "slot") {
-            std::istringstream slotStream(line);
-            std::string verb, arg;
-            if (!(slotStream >> verb >> arg)) {
-                std::cout << "Usage: slot <1..N | latest>\n";
-                continue;
-            }
-
-            size_t totalSlots = 0;
-            if (arg == "latest" || arg == "last" || arg == "0") {
-                if (!ProcessHelper::SetBatchSenderSlot(0, &totalSlots)) {
-                    std::cout << "[-] No active server batch slots available.\n";
-                } else {
-                    std::cout << "[+] Switched batch view to latest slot (#" << totalSlots << " of " << totalSlots << ").\n";
-                }
-            } else {
-                size_t targetSlot = 0;
-                try {
-                    targetSlot = static_cast<size_t>(std::stoull(arg));
-                } catch (...) {
-                    std::cout << "[-] Invalid slot number: " << arg << "\n";
-                    continue;
-                }
-
-                if (targetSlot == 0) {
-                    std::cout << "[-] Slot index is 1-based (use 1..N or 'latest').\n";
-                    continue;
-                }
-
-                if (!ProcessHelper::SetBatchSenderSlot(targetSlot, &totalSlots)) {
-                    if (totalSlots == 0) {
-                        std::cout << "[-] No active server batch slots available.\n";
-                    } else {
-                        std::cout << "[-] Slot #" << targetSlot << " out of range (1.." << totalSlots << ").\n";
+                    std::istringstream slotStream(line);
+                    std::string verb, arg;
+                    if (!(slotStream >> verb >> arg)) {
+                        std::cout << "Usage: slot <1..N | latest>\n";
+                        continue;
                     }
-                } else {
-                    std::cout << "[+] Switched batch view to slot #" << targetSlot << " of " << totalSlots << ".\n";
-                }
-            }
-        }
-    } // End of interactive shell loop
 
-    // Clean up process handle on exit
-    ProcessHelper::CloseHandleNative(hProcess);
-    return 0;
-}
+                    size_t totalSlots = 0;
+                    if (arg == "latest" || arg == "last" || arg == "0") {
+                        if (!ProcessHelper::SetBatchSenderSlot(0, &totalSlots)) {
+                            std::cout << "[-] No active server batch slots available.\n";
+                        } else {
+                            std::cout << "[+] Switched batch view to latest slot (#" << totalSlots << " of " << totalSlots << ").\n";
+                        }
+                    } else {
+                        size_t targetSlot = 0;
+                        try {
+                            targetSlot = static_cast<size_t>(std::stoull(arg));
+                        } catch (...) {
+                            std::cout << "[-] Invalid slot number: " << arg << "\n";
+                            continue;
+                        }
+
+                        if (targetSlot == 0) {
+                            std::cout << "[-] Slot index is 1-based (use 1..N or 'latest').\n";
+                            continue;
+                        }
+
+                        if (!ProcessHelper::SetBatchSenderSlot(targetSlot, &totalSlots)) {
+                            if (totalSlots == 0) {
+                                std::cout << "[-] No active server batch slots available.\n";
+                            } else {
+                                std::cout << "[-] Slot #" << targetSlot << " out of range (1.." << totalSlots << ").\n";
+                            }
+                        } 
+                        
+                        else {
+                            std::cout << "[+] Switched batch view to slot #" << targetSlot << " of " << totalSlots << ".\n";
+                        }
+                    }
+            } else if (cmd == "rec") {
+                if (args.empty()) {
+                    std::cout << "[-] Usage: rec <hex_key>\n";
+                    continue;
+                }
+
+                uintptr_t addr = 0;
+                float curVal = 0.0f;
+                if (!ProcessHelper::FindCandidateByHexKey(args[0], addr, curVal) || addr == 0) {
+                    std::cout << "[-] Key '" << args[0] << "' not found in active filterall batches.\n";
+                    continue;
+                }
+
+                if (Conjure::Record(hProcess, targetPid, args[0], addr, curVal, true)) {
+                    std::cout << "[+] Recorded [" << args[0] << "] -> 0x"
+                            << std::hex << addr << std::dec << " (val=" << curVal << ")\n";
+                } else {
+                    std::cout << "[-] Failed to record key '" << args[0] << "'.\n";
+                }
+            } else if (cmd == "recall") {
+                if (args.empty()) {
+                    std::cout << "[-] Usage: recall <hex_key>\n";
+                    continue;
+                }
+
+                auto rec = Conjure::Recall(hProcess, args[0]);
+                if (!rec.has_value()) {
+                    std::cout << "[-] No saved record found for key '" << args[0] << "'.\n";
+                    continue;
+                }
+
+                std::cout << "[+] Recalled [" << rec->hexKey << "] -> Live Addr: 0x"
+                        << std::hex << rec->targetAddress << std::dec;
+                if (rec->hasStaticChain) {
+                    std::cout << " (" << rec->moduleName << "+0x" << std::hex << rec->moduleOffset
+                            << std::dec << " -> +" << rec->ptrDelta << ")";
+                }
+                std::cout << "\n";
+
+            }
+    } // while true
+        // Clean up process handle on exit
+        ProcessHelper::CloseHandleNative(hProcess);
+        return 0;
+} //\

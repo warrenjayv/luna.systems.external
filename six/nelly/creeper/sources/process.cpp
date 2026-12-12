@@ -20,6 +20,10 @@
 #include <vector>
 
 #include <unordered_set>
+#include <algorithm>
+#include <cctype>
+#include <sstream>
+#include <string>
 
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
@@ -2050,8 +2054,17 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
                 << " | Pool: " << remainingTotal
                 << " | Tick: " << tickCount << "\n";
             oss << "----------------------------------------------------------------------------\n";
-            oss << "Address            | Current     | DeltaOrigin | PathDist    | Hits\n";
+            oss << "Key        | Address            | Current     | DeltaOrigin | PathDist    | Hits\n";
             oss << "----------------------------------------------------------------------------\n";
+
+            auto formatHexKey = [](uintptr_t addr) -> std::string {
+                uint32_t folded = static_cast<uint32_t>((addr >> 16) ^ (addr & 0xFFFFULL));
+                if (folded == 0) folded = 0x1A2B;
+                uint16_t shortKey = static_cast<uint16_t>(folded & 0xFFFFU);
+                std::ostringstream kss;
+                kss << "[ 0x" << std::hex << std::nouppercase << std::setw(4) << std::setfill('0') << shortKey << "]";
+                return kss.str();
+            };
 
             if (activeChanging.empty()) {
                 oss << "(Scanning batches for linear movement within maxDist="
@@ -2059,7 +2072,8 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
             } else {
                 for (const auto& item : activeChanging) {
                     float deltaOrigin = std::fabs(item.currentValue - item.initialValue);
-                    oss << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
+                    oss << formatHexKey(item.address) << " | "
+                        << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
                         << std::dec << std::setfill(' ') << " | "
                         << std::setw(11) << std::fixed << std::setprecision(4) << item.currentValue << " | "
                         << std::setw(11) << std::fixed << std::setprecision(4) << deltaOrigin << " | "
@@ -2740,5 +2754,62 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         g_selectedServerSlotOneBased.store(static_cast<int>(slotOneBased));
         return true;
     } //\ SetBatchSenderSlot
+
+    std::string NormalizeShortHexKey(const std::string& raw) {
+        std::string s = raw;
+        if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+            s = s.substr(2);
+        }
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        while (s.size() > 4 && s.front() == '0') {
+            s.erase(s.begin());
+        }
+        while (s.size() < 4) {
+            s.insert(s.begin(), '0');
+        }
+        return s;
+    } //\ NormalizeShortHexKey
+
+    std::string MakeShortHexKey(uintptr_t addr) {
+        uint32_t folded = static_cast<uint32_t>((addr >> 16) ^ (addr & 0xFFFFULL));
+        if (folded == 0) folded = 0x1A2B;
+        uint16_t shortKey = static_cast<uint16_t>(folded & 0xFFFFU);
+        std::ostringstream oss;
+        oss << std::hex << std::nouppercase << std::setw(4) << std::setfill('0') << shortKey;
+        return oss.str();
+    } //\ MakeShortHexKey
+
+    bool FindCandidateByHexKey(const std::string& hexKey, uintptr_t& outAddress, float& outCurrentValue) {
+        std::string target = NormalizeShortHexKey(hexKey);
+        if (target.empty()) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(g_filterAllBatchMutex);
+        const std::vector<std::vector<LiveFloatEntry>>* pool = nullptr;
+        if (g_activeFilterAllBatches != nullptr && !g_activeFilterAllBatches->empty()) {
+            pool = g_activeFilterAllBatches;
+        } else if (!g_publishedFilterAllBatches.empty()) {
+            pool = &g_publishedFilterAllBatches;
+        }
+
+        if (!pool) {
+            return false;
+        }
+
+        for (const auto& batch : *pool) {
+            for (const auto& entry : batch) {
+                if (MakeShortHexKey(entry.address) == target) {
+                    outAddress = entry.address;
+                    outCurrentValue = entry.currentValue;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    } //\ FindCandidateByHexKey
 
 } //\ ProcessHelper

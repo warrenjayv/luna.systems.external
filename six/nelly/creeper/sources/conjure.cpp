@@ -1,5 +1,6 @@
 #include "conjure.h"
 #include <windows.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
@@ -9,6 +10,10 @@
 #include <vector>
 #include <psapi.h>
 #include <cstring>
+#include <algorithm>
+#include <cctype>
+
+namespace fs = std::filesystem;
 
 // Native NT Undocumented Definitions & Structures
 typedef LONG NTSTATUS;
@@ -515,6 +520,161 @@ namespace Conjure {
             return it->second;
         }
         return std::nullopt;
-    }
+    } //\ GetRange
+
+    std::string NormalizeHexKey(const std::string& rawKey) {
+        std::string s = rawKey;
+        if (s.size() >= 2 && (s[0] == '0') && (s[1] == 'x' || s[1] == 'X')) {
+            s = s.substr(2);
+        }
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return s;
+    } //\ NormalizeHexKey
+
+    fs::path GetRecordFilePath(const std::string& hexKey) {
+        return fs::path("config") / "records" / (NormalizeHexKey(hexKey) + ".rec");
+    } //\ GetRecordFilePath
+
+    uintptr_t GetModuleBaseByName(HANDLE hProcess, const std::string& moduleName) {
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE || moduleName.empty()) {
+            return 0;
+        }
+        HMODULE mods[1024];
+        DWORD cbNeeded = 0;
+        if (!EnumProcessModules(hProcess, mods, sizeof(mods), &cbNeeded)) {
+            return 0;
+        }
+        size_t count = cbNeeded / sizeof(HMODULE);
+        for (size_t i = 0; i < count; ++i) {
+            char nameBuf[MAX_PATH] = {0};
+            if (GetModuleBaseNameA(hProcess, mods[i], nameBuf, sizeof(nameBuf))) {
+                if (_stricmp(nameBuf, moduleName.c_str()) == 0) {
+                    return reinterpret_cast<uintptr_t>(mods[i]);
+                }
+            }
+        }
+        return 0;
+    } //\ GetModuleBaseByName
+
+    std::string GenerateHexKey(uintptr_t address) {
+        // Fold 64-bit address into an 8-hex-char identifier
+        uint32_t folded = static_cast<uint32_t>((address >> 32) ^ (address & 0xFFFFFFFFULL));
+        if (folded == 0) folded = 0x1A2B3C4D;
+        std::ostringstream oss;
+        oss << std::hex << std::nouppercase << std::setw(8) << std::setfill('0') << folded;
+        return oss.str();
+    } //\ GenerateHexKey
+    
+    bool Record(HANDLE hProcess,
+                DWORD processId,
+                const std::string& hexKey,
+                uintptr_t targetAddress,
+                float currentValue,
+                bool resolveStaticPointer) {
+        std::string normKey = NormalizeHexKey(hexKey);
+        if (normKey.empty() || targetAddress == 0) {
+            return false;
+        }
+
+        std::error_code ec;
+        fs::create_directories(fs::path("config") / "records", ec);
+
+        KeyedAddressRecord rec;
+        rec.hexKey = normKey;
+        rec.targetAddress = targetAddress;
+        rec.lastKnownValue = currentValue;
+
+        if (resolveStaticPointer && hProcess && hProcess != INVALID_HANDLE_VALUE && processId != 0) {
+            auto matches = PointerScan(hProcess, processId, targetAddress, 1000);
+            if (!matches.empty()) {
+                // Prefer DIRECT match if available, otherwise closest match
+                const PointerScanMatch* best = &matches[0];
+                for (const auto& m : matches) {
+                    if (m.mode == "DIRECT") {
+                        best = &m;
+                        break;
+                    }
+                }
+                rec.hasStaticChain = true;
+                rec.moduleName = best->moduleName;
+                rec.moduleOffset = best->moduleOffset;
+                rec.ptrDelta = best->deltaFromTarget;
+            }
+        }
+
+        fs::path outPath = GetRecordFilePath(normKey);
+        std::ofstream out(outPath, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+
+        out << std::hex << std::nouppercase;
+        out << "key=" << rec.hexKey << "\n";
+        out << "target=0x" << rec.targetAddress << "\n";
+        out << "has_static=" << std::dec << (rec.hasStaticChain ? 1 : 0) << "\n";
+        out << "module=" << rec.moduleName << "\n";
+        out << "module_offset=0x" << std::hex << rec.moduleOffset << "\n";
+        out << "ptr_delta=" << std::dec << rec.ptrDelta << "\n";
+        out << "last_float=" << std::fixed << std::setprecision(6) << rec.lastKnownValue << "\n";
+
+        return out.good();
+    } //\ Record
+
+    std::optional<KeyedAddressRecord> Recall(HANDLE hProcess, const std::string& hexKey) {
+        std::string normKey = NormalizeHexKey(hexKey);
+        if (normKey.empty()) {
+            return std::nullopt;
+        }
+
+        fs::path inPath = GetRecordFilePath(normKey);
+        std::ifstream in(inPath);
+        if (!in.is_open()) {
+            return std::nullopt;
+        }
+
+        KeyedAddressRecord rec;
+        rec.hexKey = normKey;
+
+        std::string line;
+        while (std::getline(in, line)) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = line.substr(0, eq);
+            std::string v = line.substr(eq + 1);
+
+            if (k == "target") {
+                rec.targetAddress = static_cast<uintptr_t>(std::stoull(v, nullptr, 16));
+            } else if (k == "has_static") {
+                rec.hasStaticChain = (std::stoi(v) != 0);
+            } else if (k == "module") {
+                rec.moduleName = v;
+            } else if (k == "module_offset") {
+                rec.moduleOffset = static_cast<uintptr_t>(std::stoull(v, nullptr, 16));
+            } else if (k == "ptr_delta") {
+                rec.ptrDelta = static_cast<ptrdiff_t>(std::stoll(v, nullptr, 10));
+            } else if (k == "last_float") {
+                rec.lastKnownValue = std::stof(v);
+            }
+        }
+
+        // Re-resolve live address using static module base + moduleOffset -> dereference pointer + ptrDelta
+        if (rec.hasStaticChain && !rec.moduleName.empty() && hProcess && hProcess != INVALID_HANDLE_VALUE) {
+            uintptr_t modBase = GetModuleBaseByName(hProcess, rec.moduleName);
+            if (modBase != 0) {
+                uintptr_t ptrAddr = modBase + rec.moduleOffset;
+                uintptr_t pointedVal = 0;
+                SIZE_T bytesRead = 0;
+                if (ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(ptrAddr), &pointedVal, sizeof(pointedVal), &bytesRead) &&
+                    bytesRead == sizeof(pointedVal) &&
+                    pointedVal != 0) {
+                    rec.targetAddress = static_cast<uintptr_t>(static_cast<intptr_t>(pointedVal) + rec.ptrDelta);
+                }
+            }
+        }
+
+        return rec;
+    } //\ Recall
 
 } // namespace Conjure

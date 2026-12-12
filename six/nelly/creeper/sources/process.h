@@ -45,5 +45,6 @@ namespace ProcessHelper {
     void StopBatchSender();
     void ClearBatchSenderData();
     bool IsBatchSenderRunning();
+    bool FindCandidateByHexKey(const std::string& hexKey, uintptr_t& outAddress, float& outCurrentValue);
     
 }
