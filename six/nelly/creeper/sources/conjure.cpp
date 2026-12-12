@@ -14,6 +14,7 @@
 #include <cctype>
 
 namespace fs = std::filesystem;
+const fs::path kRecordsFilePath = fs::path("config") / "records";
 
 // Native NT Undocumented Definitions & Structures
 typedef LONG NTSTATUS;
@@ -566,115 +567,183 @@ namespace Conjure {
         oss << std::hex << std::nouppercase << std::setw(8) << std::setfill('0') << folded;
         return oss.str();
     } //\ GenerateHexKey
-    
-    bool Record(HANDLE hProcess,
-                DWORD processId,
-                const std::string& hexKey,
-                uintptr_t targetAddress,
-                float currentValue,
-                bool resolveStaticPointer) {
-        std::string normKey = NormalizeHexKey(hexKey);
-        if (normKey.empty() || targetAddress == 0) {
+ 
+    bool ParseRecordFields(const std::string& rawLine, KeyedAddressRecord& outRec, std::string& outKey) {
+        // Pipe-delimited record format:
+        // key|target_hex|has_static|module|module_offset_hex|ptr_delta|last_float
+        std::vector<std::string> parts;
+        std::stringstream ss(rawLine);
+        std::string token;
+        while (std::getline(ss, token, '|')) {
+            parts.push_back(token);
+        }
+        if (parts.size() < 7 || parts[0].empty()) {
             return false;
         }
 
+        try {
+            outKey = NormalizeHexKey(parts[0]);
+            outRec = KeyedAddressRecord{};
+            outRec.hexKey = outKey;
+            outRec.targetAddress = static_cast<uintptr_t>(std::stoull(parts[1], nullptr, 16));
+            outRec.hasStaticChain = (std::stoi(parts[2], nullptr, 10) != 0);
+            outRec.moduleName = parts[3];
+            outRec.moduleOffset = static_cast<uintptr_t>(std::stoull(parts[4], nullptr, 16));
+            outRec.ptrDelta = static_cast<ptrdiff_t>(std::stoll(parts[5], nullptr, 10));
+            outRec.lastKnownValue = std::stof(parts[6]);
+            return !outKey.empty();
+        } catch (...) {
+            return false;
+        }
+    } //\ ParseRecordFields
+
+    std::string SerializeRecordLine(const KeyedAddressRecord& rec) {
+        std::ostringstream oss;
+        oss << rec.hexKey << "|"
+            << std::hex << std::nouppercase << rec.targetAddress << "|"
+            << std::dec << (rec.hasStaticChain ? 1 : 0) << "|"
+            << rec.moduleName << "|"
+            << std::hex << std::nouppercase << rec.moduleOffset << "|"
+            << std::dec << rec.ptrDelta << "|"
+            << std::fixed << std::setprecision(6) << rec.lastKnownValue;
+        return oss.str();
+    }
+
+    bool WriteAllLinesAtomic(const fs::path& targetFile, const std::vector<std::string>& lines) {
         std::error_code ec;
-        fs::create_directories(fs::path("config") / "records", ec);
+        fs::create_directories(targetFile.parent_path(), ec);
 
-        KeyedAddressRecord rec;
-        rec.hexKey = normKey;
-        rec.targetAddress = targetAddress;
-        rec.lastKnownValue = currentValue;
-
-        if (resolveStaticPointer && hProcess && hProcess != INVALID_HANDLE_VALUE && processId != 0) {
-            auto matches = PointerScan(hProcess, processId, targetAddress, 1000);
-            if (!matches.empty()) {
-                // Prefer DIRECT match if available, otherwise closest match
-                const PointerScanMatch* best = &matches[0];
-                for (const auto& m : matches) {
-                    if (m.mode == "DIRECT") {
-                        best = &m;
-                        break;
-                    }
-                }
-                rec.hasStaticChain = true;
-                rec.moduleName = best->moduleName;
-                rec.moduleOffset = best->moduleOffset;
-                rec.ptrDelta = best->deltaFromTarget;
+        fs::path tempFile = targetFile.string() + ".tmp";
+        {
+            std::ofstream out(tempFile, std::ios::out | std::ios::trunc);
+            if (!out.is_open()) {
+                return false;
+            }
+            for (const auto& l : lines) {
+                out << l << "\n";
+            }
+            out.flush();
+            if (!out.good()) {
+                return false;
             }
         }
 
-        fs::path outPath = GetRecordFilePath(normKey);
-        std::ofstream out(outPath, std::ios::out | std::ios::trunc);
-        if (!out.is_open()) {
+        if (!MoveFileExA(tempFile.string().c_str(), targetFile.string().c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            fs::remove(tempFile, ec);
             return false;
         }
+        return true;
+    } //\ WriteAllLinesAtomic
 
-        out << std::hex << std::nouppercase;
-        out << "key=" << rec.hexKey << "\n";
-        out << "target=0x" << rec.targetAddress << "\n";
-        out << "has_static=" << std::dec << (rec.hasStaticChain ? 1 : 0) << "\n";
-        out << "module=" << rec.moduleName << "\n";
-        out << "module_offset=0x" << std::hex << rec.moduleOffset << "\n";
-        out << "ptr_delta=" << std::dec << rec.ptrDelta << "\n";
-        out << "last_float=" << std::fixed << std::setprecision(6) << rec.lastKnownValue << "\n";
+    bool Record(HANDLE hProcess,
+            DWORD processId,
+            const std::string& hexKey,
+            uintptr_t targetAddress,
+            float currentValue,
+            bool resolveStaticPointer) {
+    std::string normKey = NormalizeHexKey(hexKey);
+    if (normKey.empty() || targetAddress == 0) {
+        return false;
+    }
 
-        return out.good();
-    } //\ Record
+    KeyedAddressRecord rec;
+    rec.hexKey = normKey;
+    rec.targetAddress = targetAddress;
+    rec.lastKnownValue = currentValue;
 
-    std::optional<KeyedAddressRecord> Recall(HANDLE hProcess, const std::string& hexKey) {
-        std::string normKey = NormalizeHexKey(hexKey);
-        if (normKey.empty()) {
-            return std::nullopt;
+    if (resolveStaticPointer && hProcess && hProcess != INVALID_HANDLE_VALUE && processId != 0) {
+        auto matches = PointerScan(hProcess, processId, targetAddress, 1000);
+        if (!matches.empty()) {
+            // Prefer DIRECT match if available, otherwise closest match
+            const PointerScanMatch* best = &matches[0];
+            for (const auto& m : matches) {
+                if (m.mode == "DIRECT") {
+                    best = &m;
+                    break;
+                }
+            }
+            rec.hasStaticChain = true;
+            rec.moduleName = best->moduleName;
+            rec.moduleOffset = best->moduleOffset;
+            rec.ptrDelta = best->deltaFromTarget;
         }
+    }
 
-        fs::path inPath = GetRecordFilePath(normKey);
-        std::ifstream in(inPath);
-        if (!in.is_open()) {
-            return std::nullopt;
-        }
+    std::vector<std::string> lines;
+    bool replaced = false;
+    std::string newLine = SerializeRecordLine(rec);
 
-        KeyedAddressRecord rec;
-        rec.hexKey = normKey;
-
+    std::ifstream in(kRecordsFilePath);
+    if (in.is_open()) {
         std::string line;
         while (std::getline(in, line)) {
-            auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = line.substr(0, eq);
-            std::string v = line.substr(eq + 1);
-
-            if (k == "target") {
-                rec.targetAddress = static_cast<uintptr_t>(std::stoull(v, nullptr, 16));
-            } else if (k == "has_static") {
-                rec.hasStaticChain = (std::stoi(v) != 0);
-            } else if (k == "module") {
-                rec.moduleName = v;
-            } else if (k == "module_offset") {
-                rec.moduleOffset = static_cast<uintptr_t>(std::stoull(v, nullptr, 16));
-            } else if (k == "ptr_delta") {
-                rec.ptrDelta = static_cast<ptrdiff_t>(std::stoll(v, nullptr, 10));
-            } else if (k == "last_float") {
-                rec.lastKnownValue = std::stof(v);
+            if (line.empty()) continue;
+            KeyedAddressRecord existingRec;
+            std::string existingKey;
+            if (ParseRecordFields(line, existingRec, existingKey) && existingKey == normKey) {
+                lines.push_back(newLine);
+                replaced = true;
+            } else {
+                lines.push_back(line);
             }
         }
+    }
 
-        // Re-resolve live address using static module base + moduleOffset -> dereference pointer + ptrDelta
-        if (rec.hasStaticChain && !rec.moduleName.empty() && hProcess && hProcess != INVALID_HANDLE_VALUE) {
-            uintptr_t modBase = GetModuleBaseByName(hProcess, rec.moduleName);
-            if (modBase != 0) {
-                uintptr_t ptrAddr = modBase + rec.moduleOffset;
-                uintptr_t pointedVal = 0;
-                SIZE_T bytesRead = 0;
-                if (ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(ptrAddr), &pointedVal, sizeof(pointedVal), &bytesRead) &&
-                    bytesRead == sizeof(pointedVal) &&
-                    pointedVal != 0) {
-                    rec.targetAddress = static_cast<uintptr_t>(static_cast<intptr_t>(pointedVal) + rec.ptrDelta);
-                }
+    if (!replaced) {
+        lines.push_back(newLine);
+    }
+
+    return WriteAllLinesAtomic(kRecordsFilePath, lines);
+} //\ Record
+
+std::optional<KeyedAddressRecord> Recall(HANDLE hProcess, const std::string& hexKey) {
+    std::string normKey = NormalizeHexKey(hexKey);
+    if (normKey.empty()) {
+        return std::nullopt;
+    }
+
+    std::ifstream in(kRecordsFilePath);
+    if (!in.is_open()) {
+        return std::nullopt;
+    }
+
+    std::optional<KeyedAddressRecord> found;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        KeyedAddressRecord parsed;
+        std::string lineKey;
+        if (ParseRecordFields(line, parsed, lineKey) && lineKey == normKey) {
+            found = parsed;
+            break;
+        }
+    }
+
+    if (!found.has_value()) {
+        return std::nullopt;
+    }
+
+    KeyedAddressRecord& rec = *found;
+
+    // Re-resolve live address using static module base + moduleOffset -> dereference pointer + ptrDelta
+    if (rec.hasStaticChain && !rec.moduleName.empty() && hProcess && hProcess != INVALID_HANDLE_VALUE) {
+        uintptr_t modBase = GetModuleBaseByName(hProcess, rec.moduleName);
+        if (modBase != 0) {
+            uintptr_t ptrAddr = modBase + rec.moduleOffset;
+            uintptr_t pointedVal = 0;
+            SIZE_T bytesRead = 0;
+            if (ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(ptrAddr), &pointedVal, sizeof(pointedVal), &bytesRead) &&
+                bytesRead == sizeof(pointedVal) &&
+                pointedVal != 0) {
+                rec.targetAddress = static_cast<uintptr_t>(static_cast<intptr_t>(pointedVal) + rec.ptrDelta);
             }
         }
+    }
 
-        return rec;
-    } //\ Recall
+    return rec;
+} //\ Recall
+
+
 
 } // namespace Conjure
