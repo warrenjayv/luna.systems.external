@@ -43,6 +43,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
               << " stopbatch                                     - Stop the batch sender\n"
               << " batchclear                                    - Clear all saved batches from memory\n"
+              << " rec <hex_key>                                 - Save a keyed address record to config/records/<key>.rec\n"
               << " recall                                        - Start the recall float monitor\n"
               << " stoprecall                                    - Stop the recall float monitor\n"
               << " exit                                          - Close handle and exit session\n\n";

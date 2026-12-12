@@ -2505,6 +2505,16 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     } //\ GetActiveBatchTarget
 
     void BatchSenderWorker(HANDLE hProcess, DWORD processId) {
+        auto formatHexKey = [](uintptr_t addr) -> std::string {
+            uint16_t keyVal = static_cast<uint16_t>(addr & 0xFFFFULL);
+            if (keyVal == 0) {
+                keyVal = static_cast<uint16_t>(((addr >> 16) ^ 0x1A2BU) & 0xFFFFU);
+            }
+            std::ostringstream kss;
+            kss << "[ 0x" << std::hex << std::nouppercase << std::setw(4) << std::setfill('0') << keyVal << "]";
+            return kss.str();
+        };
+
         std::string currentPtyPath = GetActiveBatchTarget();
         std::string shellCmd = "sh -c \"cat > " + currentPtyPath + "\"";
         FILE* ptyOut = _popen(shellCmd.c_str(), "wb");
@@ -2626,20 +2636,21 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 << " | Addrs: " << workingBatch.size()
                 << " | Changed: " << changedCount
                 << " | Tick: " << tickCount << "\n";
-            oss << "----------------------------------------------------------------------------\n";
-            oss << "Address            | FloatValue  | DeltaOrigin | PathDist    | Hits\n";
-            oss << "----------------------------------------------------------------------------\n";
+            oss << "---------------------------------------------------------------------------------------\n";
+            oss << "Key       | Address            | FloatValue  | DeltaOrigin | PathDist    | Hits\n";
+            oss << "---------------------------------------------------------------------------------------\n";
 
             for (const auto& item : workingBatch) {
                 float deltaOrigin = std::fabs(item.currentValue - item.initialValue);
-                oss << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
+                oss << formatHexKey(item.address) << " | "
+                    << "0x" << std::hex << std::setw(14) << std::setfill('0') << item.address
                     << std::dec << std::setfill(' ') << " | "
                     << std::setw(11) << std::fixed << std::setprecision(4) << item.currentValue << " | "
                     << std::setw(11) << std::fixed << std::setprecision(4) << deltaOrigin << " | "
                     << std::setw(11) << std::fixed << std::setprecision(4) << item.totalDistance << " | "
                     << std::setw(4) << item.changeCount << "\n";
             }
-            oss << "----------------------------------------------------------------------------\n";
+            oss << "---------------------------------------------------------------------------------------\n";
 
             std::string outStr = oss.str();
             if (fwrite(outStr.data(), 1, outStr.size(), ptyOut) == 0 || fflush(ptyOut) != 0) {
@@ -2663,7 +2674,6 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         g_isBatchSenderRunning.store(false);
         std::cout << "\n[+] Batch sender on '" << currentPtyPath << "' stopped.\n" << std::flush;
     } //\ BatchSenderWorker
-
 
     bool StartBatchSender(HANDLE hProcess, DWORD processId, size_t batchNumberOneBased, const std::string& ptyTarget, int intervalMs) {
         if (!hProcess || hProcess == INVALID_HANDLE_VALUE || batchNumberOneBased == 0) {
@@ -2917,5 +2927,15 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     bool IsRecallFloatMonitorRunning() {
         return g_isRecallFloatMonitorRunning.load();
     } //\ IsRecallFloatMonitorRunning
+
+    std::string FormatBatchHexKey(uintptr_t addr) {
+        uint16_t keyVal = static_cast<uint16_t>(addr & 0xFFFFULL);
+        if (keyVal == 0) {
+            keyVal = static_cast<uint16_t>(((addr >> 16) ^ 0x1A2BU) & 0xFFFFU);
+        }
+        std::ostringstream oss;
+        oss << "[ 0x" << std::hex << std::nouppercase << std::setw(4) << std::setfill('0') << keyVal << "]";
+        return oss.str();
+    } //\ FormatBatchHexKey
 
 } //\ ProcessHelper
