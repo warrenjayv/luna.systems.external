@@ -839,6 +839,88 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
                 }
                 ProcessHelper::StopRecallFloatMonitor();
                 std::cout << "[+] Stopped recall float monitor thread.\n" << std::flush;
+            } else if (cmd == "sig") {
+                if (args.empty()) {
+                    std::cout << "[-] Usage: sig <key> [hex_address_or_hexkey]\n"
+                            << "    Example: sig health 0xa96c   (or sig health 0x00020b8004a96c)\n";
+                    continue;
+                }
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
+
+                std::string key = args[0];
+                uintptr_t targetAddr = 0;
+                float dummyVal = 0.0f;
+
+                if (args.size() >= 2) {
+                    if (ProcessHelper::FindCandidateByHexKey(args[1], targetAddr, dummyVal)) {
+                        // Resolved from active/published filterall batch key
+                    } else {
+                        try {
+                            targetAddr = static_cast<uintptr_t>(std::stoull(args[1], nullptr, 0));
+                        } catch (...) {
+                            std::cout << "[-] Invalid address or unknown batch key: '" << args[1] << "'.\n";
+                            continue;
+                        }
+                    }
+                }
+
+                if (targetAddr == 0) {
+                    std::cout << "[-] Provide a valid hex address or batch key.\n";
+                    continue;
+                }
+
+                if (Conjure::SaveSignature(hProcess, key, targetAddr, 500)) {
+                    std::cout << "[+] Saved +/-500B signature for '" << key << "' at 0x"
+                            << std::hex << targetAddr << std::dec << " in config/record/\n";
+                } else {
+                    std::cout << "[-] Failed to capture/save signature for '" << key << "'.\n";
+                }
+            }
+            else if (cmd == "pullsig") {
+                if (args.size() < 2) {
+                    std::cout << "[-] Usage: pullsig <key> <pty_target> [interval_ms]\n"
+                            << "    Example: pullsig health pty1 100\n";
+                    continue;
+                }
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
+
+                std::string key = args[0];
+                std::string ptyTarget = args[1];
+                int intervalMs = 100;
+                if (args.size() >= 3) {
+                    try {
+                        size_t idx = 0;
+                        intervalMs = std::stoi(args[2], &idx);
+                        if (idx != args[2].size() || intervalMs < 10) {
+                            std::cout << "[-] Invalid interval_ms: '" << args[2] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
+                        std::cout << "[-] Invalid interval_ms: '" << args[2] << "'.\n";
+                        continue;
+                    }
+                }
+
+                if (Conjure::PullSignature(hProcess, targetPid, key, ptyTarget, intervalMs)) {
+                    std::cout << "[+] Matched signature '" << key << "' and started monitor -> "
+                            << ptyTarget << " (" << intervalMs << " ms)";
+                    if (IsServerConnected()) {
+                        std::cout << " + server";
+                    }
+                    std::cout << "\n";
+                } else {
+                    std::cout << "[-] Signature '" << key << "' not found in config/record/ or pattern not matched in process.\n";
+                }
+            }
+            else if (cmd == "stopsig") {
+                Conjure::StopSignatureMonitor();
+                std::cout << "[+] Stopped signature monitor thread.\n";
             }
     } // while true
     

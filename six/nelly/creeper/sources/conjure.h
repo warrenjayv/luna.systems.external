@@ -69,5 +69,25 @@ namespace Conjure {
 
     // Load a keyed address record from config/records/<key>.rec and resolve live address if possible
     std::optional<KeyedAddressRecord> Recall(HANDLE hProcess, const std::string& hexKey);
+
+    struct SignatureRecord {
+        std::string key;
+        uintptr_t originalAddress = 0;
+        ptrdiff_t targetOffsetInWindow = 0; // targetAddress - windowStart
+        std::vector<uint8_t> bytes;         // Captured bytes around [originalAddress - 500, originalAddress + 500]
+        std::vector<uint8_t> mask;          // 1 = match byte, 0 = wildcard/ignore
+    }; //\ SignatureRecord
+
+    // Captures +/-500 bytes around targetAddress, builds a signature, and saves to config/record/<key>.sig
+    bool SaveSignature(HANDLE hProcess, const std::string& key, uintptr_t targetAddress, size_t radiusBytes = 500);
+
+    // Searches process memory for the saved signature, resolves the live target address,
+    // and starts a background thread streaming to ptyTarget and the connected server.
+    bool PullSignature(HANDLE hProcess, DWORD processId, const std::string& key,
+                     const std::string& ptyTarget, int intervalMs = 100);
+
+    // Stops the active signature monitor thread if running
+    void StopSignatureMonitor();
+    bool IsSignatureMonitorRunning();
     
 }
