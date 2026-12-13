@@ -63,6 +63,13 @@ export function _crpt(
   return _cr;
 } //\ _crpt
 
+function setPointLabel(dot: Container, text: string): void {
+  const label = dot.children.find((child): child is Text => child instanceof Text);
+  if (label && label.text !== text) {
+    label.text = text;
+  }
+} //\ setPointLabel
+
 // draw or update all closest-address point pairs on the target stage
 export function _drawPoints(
   stage: Container,
@@ -117,4 +124,24 @@ export function _cstr_test(): void {
     1: "ready to populate.\n",
     2: "...",
   };
+}
+let _centerAxis: Graphics | null = null;
+
+export function _drawCenterCrosshair(
+    stage: Container,
+    width: number,
+    height: number,
+  ): void {
+    if (!_centerAxis) {
+      _centerAxis = new Graphics();
+      stage.addChildAt(_centerAxis, 0);
+    }
+
+    const cx = width / 2;
+    const cy = height / 2;
+
+    _centerAxis.clear();
+    _centerAxis.moveTo(cx - 12, cy).lineTo(cx + 12, cy);
+    _centerAxis.moveTo(cx, cy - 12).lineTo(cx, cy + 12);
+    _centerAxis.stroke({ width: 1, color: 0x335c67, alpha: 0.7 });
 }

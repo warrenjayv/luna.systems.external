@@ -53,6 +53,8 @@ let _ctxt: Text;
             app.screen.width,
             app.screen.height,
           );
+
+          _pen._drawCenterCrosshair(app.stage, app.screen.width, app.screen.height);
         }); 
 
         // _buc._attach(1164);

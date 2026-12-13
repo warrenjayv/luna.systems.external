@@ -40,8 +40,10 @@ let viewportWidth = 1200;
 let viewportHeight = 800;
 
 const MAX_SAMPLES = 50;
-const MIN_FLOAT = 0;
-const MAX_FLOAT = 1000;
+const MIN_FLOAT = -2000;
+const MAX_FLOAT = 2000;
+const HALF_SPAN = (MAX_FLOAT - MIN_FLOAT) / 2; 
+const CENTER_FLOAT = (MIN_FLOAT + MAX_FLOAT) / 2; 
 const sampleByAddr = new Map<bigint, FloatSample>();
 
 const RECORD_REGEX = /<\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\s*(?:,\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*>|>\s*<\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*>)/g;
@@ -103,6 +105,11 @@ function buildClosestAddressPairs(
   const usableW = Math.max(100, width - padX * 2);
   const usableH = Math.max(100, height - padTop - padBottom);
 
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const halfW = usableW / 2;
+  const halfH = usableH / 2;
+
   const cappedEntries = Array.from(map.entries()).slice(-MAX_SAMPLES);
   const workingMap = new Map<bigint, FloatSample>(cappedEntries);
 
@@ -132,32 +139,28 @@ function buildClosestAddressPairs(
     used.add(cand.a);
     used.add(cand.b);
 
-    const valA = Number.isFinite(sA.value) ? sA.value : 0;
-    const valB = Number.isFinite(sB.value) ? sB.value : 0;
+    const rawA = Number.isFinite(sA.value) ? sA.value : 0;
+    const rawB = Number.isFinite(sB.value) ? sB.value : 0;
 
-    const normA = Math.max(
-      0,
-      Math.min(1, (valA - MIN_FLOAT) / (MAX_FLOAT - MIN_FLOAT)),
-    );
-    const rawNormB = Math.max(
-      0,
-      Math.min(1, (valB - MIN_FLOAT) / (MAX_FLOAT - MIN_FLOAT)),
-    );
-    const normB = idx % 2 === 0 ? rawNormB : 1 - rawNormB;
+    const valA = Math.max(MIN_FLOAT, Math.min(MAX_FLOAT, rawA));
+    const valB = Math.max(MIN_FLOAT, Math.min(MAX_FLOAT, rawB));
+
+    const normX = (valA - CENTER_FLOAT) / HALF_SPAN;
+    const normY = (valB - CENTER_FLOAT) / HALF_SPAN;
 
     pairs.push({
       id: `${sA.address}-${sB.address}`,
       addrA: sA.address,
       addrB: sB.address,
-      x: padX + normA * usableW,
-      y: padTop + normB * usableH,
+      x: centerX + normX * halfW,
+      y: centerY - normY * halfH,
       valA,
       valB,
     });
   }
 
   return pairs;
-}
+} //\ buildClosestAddressPairs
 
 self.onmessage = (event: MessageEvent<WorkerIncomingMessage>) => {
   const msg = event.data;

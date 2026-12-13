@@ -5,8 +5,8 @@ const PORT = Number.parseInt(process.env.MTU_PORT || "9001", 10) || 9001;
 const COUNT = Number.parseInt(process.env.MTU_COUNT || "50", 10) || 50;
 const TICK_MS = Number.parseInt(process.env.MTU_TICK_MS || "100", 10) || 100;
 
-const MIN_VAL = 0;
-const MAX_VAL = 1000;
+const MIN_VAL = -2000;
+const MAX_VAL = 2000;
 const MAX_SPEED = 6.0;
 
 function randRange(min, max) {
