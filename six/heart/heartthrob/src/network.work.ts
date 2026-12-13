@@ -44,8 +44,7 @@ const MIN_FLOAT = 0;
 const MAX_FLOAT = 1000;
 const sampleByAddr = new Map<bigint, FloatSample>();
 
-const RECORD_REGEX =
-  /<\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*>/g;
+const RECORD_REGEX = /<\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\s*(?:,\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*>|>\s*<\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*>)/g;
 
 function parseAddrBigInt(addr: string): bigint | null {
   try {
@@ -72,7 +71,7 @@ function parseChunk(chunk: string): FloatSample[] {
     let match: RegExpExecArray | null;
     while ((match = RECORD_REGEX.exec(trimmed)) !== null) {
       const addrRaw = match[1];
-      const valRaw = match[2];
+      const valRaw = match[2] ?? match[3];
       const parsedFloat = Number.parseFloat(valRaw);
       if (Number.isFinite(parsedFloat)) {
         const normalizedAddr = addrRaw.toLowerCase().startsWith("0x")

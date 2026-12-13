@@ -14,12 +14,28 @@ const _drawnPoints = new Map<string, Container>();
 export const _cost = new TextStyle({
   fontFamily: "Arial",
   fontSize: 10,
-  fontStyle: "italic",
   fontWeight: "normal",
   fill: "#ffffff",
   wordWrap: true,
   wordWrapWidth: 440,
 });
+
+// dot label style
+export const _dbl = new TextStyle({
+  fontFamily: "Arial",
+  fontSize: 8,
+  fontStyle: "normal",
+  fontWeight: "normal",
+  fill: "#ffffff",
+  wordWrap: true,
+  wordWrapWidth: 440,
+});
+
+function formatPointLabel(pt: PointPair): string {
+  const rA = Math.round(pt.valA);
+  const rB = Math.round(pt.valB);
+  return `${rA}, ${rB}`;
+} //\ formatPointLabel
 
 // create point instance
 export function _crpt(
@@ -31,7 +47,7 @@ export function _crpt(
 ): Container {
   const _cr = new Container();
   const _cg = new Graphics();
-  const _el = new Text({ text: _lb, style: _cost });
+  const _el = new Text({ text: _lb, style: _dbl });
 
   _cg.circle(0, 0, _r);
   _cg.fill({ color: _hc });
@@ -61,14 +77,16 @@ export function _drawPoints(
 
     const x = Math.max(16, Math.min(width - 16, pt.x));
     const y = Math.max(16, Math.min(height - 16, pt.y));
+    const formatted = formatPointLabel(pt);
 
     let dot = _drawnPoints.get(pt.id);
     if (!dot) {
-      dot = _crpt(x, y, POINT_RADIUS, 0x00e5ff, `${pt.addrA} / ${pt.addrB}`);
+      dot = _crpt(x, y, POINT_RADIUS, 0x00e5ff, `${pt.valA} / ${pt.valB}`);
       stage.addChild(dot);
       _drawnPoints.set(pt.id, dot);
     } else {
       dot.position.set(x, y);
+      setPointLabel(dot, formatted);
     }
   }
 
