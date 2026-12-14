@@ -46,6 +46,9 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " rec <hex_key>                                 - Save a keyed address record to config/records/<key>.rec\n"
               << " recall                                        - Start the recall float monitor\n"
               << " stoprecall                                    - Stop the recall float monitor\n"
+              << " sigsave <key> <hex_address>                   - Save a signature of bytes around a target address to config/records/<key>.sig\n"
+              << " sigpull <key> <pty_target> [interval_ms]      - Pull a saved signature and start monitoring the live address\n"
+              << " stopsig                                       - Stop the signature monitor\n"
               << " exit                                          - Close handle and exit session\n\n";
 }
 
