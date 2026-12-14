@@ -1,6 +1,5 @@
 #include "conjure.h"
 #include "network.h"
-#include <windows.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -104,11 +103,22 @@ typedef NTSTATUS(WINAPI* pfnNtReadVirtualMemory)(
     PSIZE_T NumberOfBytesRead
 );
 
+struct ActiveSignatureTarget {
+    std::string key;
+    HANDLE hProcess = nullptr;
+    uintptr_t address = 0;
+    std::string ptyPath;
+    int intervalMs = 100;
+};
+
 namespace Conjure {
 
         std::atomic<bool> g_isSigMonitorRunning{false};
         std::thread g_sigMonitorThread;
         std::mutex g_sigMonitorMutex;
+        std::mutex g_sigMonitorLifecycleMutex;
+        std::mutex g_sigTargetsMutex;
+        std::map<std::string, ActiveSignatureTarget> g_activeSigTargets;
 
         const std::string kRegistryFile = "config/conjure_registry.cfg";
         const std::string kRecordsFile  = "config/records";
@@ -894,53 +904,85 @@ namespace Conjure {
         return rec;
     } //\ LoadSignatureFile
 
-    void SignatureMonitorWorker(HANDLE hProcess, uintptr_t liveTargetAddress,
-                                std::string ptyPath, int intervalMs) {
+    void SignatureMonitorWorker() {
         while (g_isSigMonitorRunning.load()) {
-            if (!hProcess || hProcess == INVALID_HANDLE_VALUE || liveTargetAddress == 0) {
+            std::vector<ActiveSignatureTarget> snapshot;
+            int minIntervalMs = 100;
+
+            {
+                std::lock_guard<std::mutex> lock(g_sigTargetsMutex);
+                if (g_activeSigTargets.empty()) {
+                    break;
+                }
+                snapshot.reserve(g_activeSigTargets.size());
+                bool first = true;
+                for (const auto& kv : g_activeSigTargets) {
+                    const ActiveSignatureTarget& entry = kv.second;
+                    if (!entry.hProcess || entry.hProcess == INVALID_HANDLE_VALUE || entry.address == 0) {
+                        continue;
+                    }
+                    snapshot.push_back(entry);
+                    if (first || entry.intervalMs < minIntervalMs) {
+                        minIntervalMs = entry.intervalMs;
+                        first = false;
+                    }
+                }
+            }
+
+            if (snapshot.empty()) {
                 break;
             }
 
-            float val = 0.0f;
-            SIZE_T bytesRead = 0;
-            BOOL ok = ReadProcessMemory(
-                hProcess,
-                reinterpret_cast<LPCVOID>(liveTargetAddress),
-                &val,
-                sizeof(float),
-                &bytesRead
-            );
-
-            if (ok && bytesRead == sizeof(float)) {
-                std::ostringstream line;
-                line << "[sig] 0x" << std::hex << std::nouppercase << liveTargetAddress
-                     << std::dec << " | " << std::fixed << std::setprecision(4) << val << "\n";
-
-                HANDLE hPty = CreateFileA(
-                    ptyPath.c_str(),
-                    GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    nullptr
-                );
-                if (hPty != INVALID_HANDLE_VALUE) {
-                    const std::string& outStr = line.str();
-                    DWORD written = 0;
-                    WriteFile(hPty, outStr.data(), static_cast<DWORD>(outStr.size()), &written, nullptr);
-                    CloseHandle(hPty);
+            for (const auto& target : snapshot) {
+                if (!g_isSigMonitorRunning.load()) {
+                    break;
                 }
 
-                if (IsServerConnected()) {
-                    std::ostringstream pkt;
-                    pkt << "<0x" << std::hex << std::nouppercase << liveTargetAddress
-                        << "," << std::dec << std::fixed << std::setprecision(6) << val << ">\n";
-                    SendToServer(pkt.str());
+                float val = 0.0f;
+                SIZE_T bytesRead = 0;
+                BOOL ok = ReadProcessMemory(
+                    target.hProcess,
+                    reinterpret_cast<LPCVOID>(target.address),
+                    &val,
+                    sizeof(float),
+                    &bytesRead
+                );
+
+                if (ok && bytesRead == sizeof(float)) {
+                    std::ostringstream line;
+                    line << "[sig:" << target.key << "] 0x"
+                        << std::hex << std::nouppercase << target.address
+                        << std::dec << " | " << std::fixed << std::setprecision(4) << val << "\n";
+
+                    HANDLE hPty = CreateFileA(
+                        target.ptyPath.c_str(),
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        nullptr
+                    );
+                    if (hPty != INVALID_HANDLE_VALUE) {
+                        const std::string& outStr = line.str();
+                        DWORD written = 0;
+                        WriteFile(hPty, outStr.data(), static_cast<DWORD>(outStr.size()), &written, nullptr);
+                        CloseHandle(hPty);
+                    }
+
+                    if (IsServerConnected()) {
+                        std::ostringstream pkt;
+                        pkt << "<0x" << std::hex << std::nouppercase << target.address
+                            << "," << std::dec << std::fixed << std::setprecision(6) << val << ">\n";
+                        SendToServer(pkt.str());
+                    }
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
+            if (minIntervalMs < 10) {
+                minIntervalMs = 10;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(minIntervalMs));
         }
 
         g_isSigMonitorRunning.store(false);
@@ -1127,23 +1169,44 @@ namespace Conjure {
             }
 
             std::string resolvedPty = NormalizeSigPtyPath(ptyTarget);
+            if (intervalMs < 10) {
+              intervalMs = 10;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_sigTargetsMutex);
+                g_activeSigTargets[safeKey] = ActiveSignatureTarget{
+                    safeKey,
+                    hProcess,
+                    resolvedTarget,
+                    resolvedPty,
+                    intervalMs
+                };
+            }
 
             std::lock_guard<std::mutex> lock(g_sigMonitorMutex);
             g_isSigMonitorRunning.store(true);
-            g_sigMonitorThread = std::thread(
-                SignatureMonitorWorker,
-                hProcess,
-                resolvedTarget,
-                resolvedPty,
-                intervalMs
-            );
+            g_sigMonitorThread = std::thread(SignatureMonitorWorker);
+
+            std::lock_guard<std::mutex> lifeLock(g_sigMonitorLifecycleMutex);
+            if (!g_isSigMonitorRunning.load()) {
+                if (g_sigMonitorThread.joinable()) {
+                    g_sigMonitorThread.join();
+                }
+                g_isSigMonitorRunning.store(true);
+                g_sigMonitorThread = std::thread(SignatureMonitorWorker);
+            }
 
             return true;
         } //\ PullSignature
 
     void StopSignatureMonitor() {
         g_isSigMonitorRunning.store(false);
-        std::lock_guard<std::mutex> lock(g_sigMonitorMutex);
+        {
+            std::lock_guard<std::mutex> lock(g_sigTargetsMutex);
+            g_activeSigTargets.clear();
+        }
+        std::lock_guard<std::mutex> lifeLock(g_sigMonitorLifecycleMutex);
         if (g_sigMonitorThread.joinable()) {
             g_sigMonitorThread.join();
         }

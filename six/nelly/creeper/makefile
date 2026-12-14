@@ -1,6 +1,7 @@
 # Compiler and flags
 CXX = g++
 CXXFLAGS = -std=c++17 -Wall -Wextra -O2 -Isources -Iheaders
+CXXFLAGS += -Wno-cast-function-type -Wno-unused-parameter
 LDFLAGS = -lws2_32
 
 # Target executable name and object paths
