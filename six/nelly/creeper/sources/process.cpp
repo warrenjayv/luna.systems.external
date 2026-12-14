@@ -12,6 +12,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <map>
 #include <unordered_map>
@@ -137,6 +138,7 @@ std::atomic<int> g_selectedServerSlotOneBased{0};
 std::atomic<bool> g_isRecallFloatMonitorRunning{false};
 std::thread g_recallFloatMonitorThread;
 std::mutex g_recallFloatMonitorMutex;
+std::atomic<float> g_filterAllMaxFloatRange{1000.0f};
 
 void JoinBatchSenderIfNeeded() {
     if (g_batchSenderThread.joinable()) {
@@ -1763,6 +1765,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
 
         using Clock = std::chrono::steady_clock;
         const FloatHeuristicParams heuristic{};
+        const float activeMaxRange = GetFilterAllMaxFloatRange();
         const size_t kBatchSize = 50;
         const auto kBatchDuration = std::chrono::seconds(60);
         const int kSeedDelayMs = 100;
@@ -1815,7 +1818,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
 
                 uintptr_t addr = kv2.first;
                 float v2 = kv2.second;
-                if (v2 == 0.0f || !IsValidPlausibleFloat(v2) || std::fabs(v2) > heuristic.maxDistance) {
+                if (v2 == 0.0f || !IsValidPlausibleFloat(v2) || std::fabs(v2) > activeMaxRange) {
                     continue;
                 }
 
@@ -1827,7 +1830,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
                 float v1 = it1->second;
                 float signedDelta = v2 - v1;
                 float absDelta = std::fabs(signedDelta);
-                if (absDelta < heuristic.minChangeThreshold || absDelta > heuristic.maxDistance) {
+                if (absDelta < heuristic.minChangeThreshold || absDelta > activeMaxRange) {
                     continue;
                 }
 
@@ -1975,8 +1978,8 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
                         float projectedDistance = entry.totalDistance + absDelta;
 
                         if (speed > heuristic.maxSpeedMetersPerSec ||
-                            std::fabs(curVal) > heuristic.maxDistance ||
-                            projectedDistance > heuristic.maxDistance) {
+                            std::fabs(curVal) > activeMaxRange ||
+                            projectedDistance > activeMaxRange) {
                             continue;
                         }
 
@@ -2071,7 +2074,7 @@ bool ReadMemoryRangeFloats(HANDLE hProcess, uintptr_t address, int count, const 
 
             if (activeChanging.empty()) {
                 oss << "(Scanning batches for linear movement within maxDist="
-                    << heuristic.maxDistance << "m...)\n";
+                    << activeMaxRange << "m...)\n";
             } else {
                 for (const auto& item : activeChanging) {
                     float deltaOrigin = std::fabs(item.currentValue - item.initialValue);
@@ -2937,5 +2940,16 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         oss << "[ 0x" << std::hex << std::nouppercase << std::setw(4) << std::setfill('0') << keyVal << "]";
         return oss.str();
     } //\ FormatBatchHexKey
+
+    void SetFilterAllMaxFloatRange(float maxRange) {
+        if (maxRange > 0.0f && std::isfinite(maxRange)) {
+            g_filterAllMaxFloatRange.store(maxRange, std::memory_order_relaxed);
+        }
+    } //\ SetFilterAllMaxFloatRange
+
+    float GetFilterAllMaxFloatRange() {
+        return g_filterAllMaxFloatRange.load(std::memory_order_relaxed);
+    } //\ GetFilterAllMaxFloatRange
+
 
 } //\ ProcessHelper

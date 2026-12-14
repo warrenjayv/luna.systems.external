@@ -50,5 +50,7 @@ namespace ProcessHelper {
     void RecallFloatMonitorWorker(HANDLE hProcess, uintptr_t targetAddress, std::string ptyPath, int intervalMs);
     void StopRecallFloatMonitor();
     bool IsRecallFloatMonitorRunning();
+    float GetFilterAllMaxFloatRange();
+    void SetFilterAllMaxFloatRange(float maxRange);
     
 }

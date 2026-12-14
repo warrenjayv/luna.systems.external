@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <cstring>
+#include <cmath>
 
 void CommandHandler::PrintUsage(const char* /*programName*/) {
     std::cout << "\n[+] Available Interactive Commands:\n"
@@ -26,6 +27,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " monitor pty<n>                                - Stream floating registers live to PTY target (e.g. monitor pty1)\n"
               << " stopmonitor                                   - Stop the floating register monitor\n"
               << " floats <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Monitor a memory range for float values and log to file\n"
+              << " maxfloatrange <max_float>                     - Set the maximum float range for filterall and refilter operations\n"
               << " filter <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Filter a memory range for float values and log to file\n"
               << " filterall <pty target> [interval_ms] [stride] \n  - Continuously filter the entire process memory for float values and log to file\n"
               << " refilter <stride>                             - Refilter the entire process memory for float values and log to file\n"
@@ -924,6 +926,29 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
             else if (cmd == "stopsig") {
                 Conjure::StopSignatureMonitor();
                 std::cout << "[+] Stopped signature monitor thread.\n";
+            } else if (cmd == "floatrange" || cmd == "maxfloat") {
+                if (args.empty()) {
+                    std::cout << "[-] Usage: floatrange <max_abs_float>\n"
+                            << "    Current range: +/-" << ProcessHelper::GetFilterAllMaxFloatRange() << "\n"
+                            << "    Example: floatrange 2000\n";
+                    continue;
+                }
+
+                float newRange = 0.0f;
+                try {
+                    size_t idx = 0;
+                    newRange = std::stof(args[0], &idx);
+                    if (idx != args[0].size() || !std::isfinite(newRange) || newRange <= 0.0f) {
+                        std::cout << "[-] Invalid float range: '" << args[0] << "' (must be > 0).\n";
+                        continue;
+                    }
+                } catch (...) {
+                    std::cout << "[-] Invalid float range: '" << args[0] << "'.\n";
+                    continue;
+                }
+
+                ProcessHelper::SetFilterAllMaxFloatRange(newRange);
+                std::cout << "[+] Updated filterall float range to +/-" << newRange << ".\n" << std::flush;
             }
     } // while true
     
