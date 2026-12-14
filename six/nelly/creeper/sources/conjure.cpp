@@ -817,6 +817,36 @@ namespace Conjure {
         return static_cast<size_t>(-1);
     } //\ FindPatternInBuffer
 
+        std::string BytesToHex(const std::vector<uint8_t>& data) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(data.size() * 2);
+        for (uint8_t b : data) {
+            out.push_back(kHex[(b >> 4) & 0x0F]);
+            out.push_back(kHex[b & 0x0F]);
+        }
+        return out;
+    } //\ BytesToHex
+
+    bool HexToBytes(const std::string& hex, std::vector<uint8_t>& out) {
+        if (hex.size() % 2 != 0) return false;
+        out.clear();
+        out.reserve(hex.size() / 2);
+        auto hexVal = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        for (size_t i = 0; i < hex.size(); i += 2) {
+            int hi = hexVal(hex[i]);
+            int lo = hexVal(hex[i + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        }
+        return true;
+    } //\ HexToBytes
+
     std::optional<SignatureRecord> LoadSignatureFile(const std::string& key) {
         fs::path path = GetSignatureFilePath(key);
         std::ifstream in(path, std::ios::binary);
@@ -1126,36 +1156,6 @@ namespace Conjure {
     fs::path GetSingleRecordFilePath() {
         return fs::path("config") / "record";
     } //\ GetSingleRecordFilePath
-
-    std::string BytesToHex(const std::vector<uint8_t>& data) {
-        static constexpr char kHex[] = "0123456789abcdef";
-        std::string out;
-        out.reserve(data.size() * 2);
-        for (uint8_t b : data) {
-            out.push_back(kHex[(b >> 4) & 0x0F]);
-            out.push_back(kHex[b & 0x0F]);
-        }
-        return out;
-    } //\ BytesToHex
-
-    bool HexToBytes(const std::string& hex, std::vector<uint8_t>& out) {
-        if (hex.size() % 2 != 0) return false;
-        out.clear();
-        out.reserve(hex.size() / 2);
-        auto hexVal = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-            return -1;
-        };
-        for (size_t i = 0; i < hex.size(); i += 2) {
-            int hi = hexVal(hex[i]);
-            int lo = hexVal(hex[i + 1]);
-            if (hi < 0 || lo < 0) return false;
-            out.push_back(static_cast<uint8_t>((hi << 4) | lo));
-        }
-        return true;
-    } //\ HexToBytes
 
     std::vector<SignatureRecord> LoadAllSignaturesFromFile() {
         std::vector<SignatureRecord> records;

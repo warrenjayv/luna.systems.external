@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <optional>
+#include <cstdint>
 
 namespace Conjure {
     struct RangeRecord {
