@@ -2,6 +2,7 @@
 #include "process.h"
 #include "network.h"
 #include "conjure.h"
+#include "scope.h"
 
 #include <windows.h>
 #include <iostream>
@@ -51,6 +52,7 @@ void CommandHandler::PrintUsage(const char* /*programName*/) {
               << " sigsave <key> <hex_address>                   - Save a signature of bytes around a target address to config/records/<key>.sig\n"
               << " sigpull <key> <pty_target> [interval_ms]      - Pull a saved signature and start monitoring the live address\n"
               << " stopsig                                       - Stop the signature monitor\n"
+              << " scope <hex_value> [width] [stride] [max_results] [include_executable] \n  - Scan entire user-space memory for a specific value\n"
               << " exit                                          - Close handle and exit session\n\n";
 }
 
@@ -949,10 +951,90 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
 
                 ProcessHelper::SetFilterAllMaxFloatRange(newRange);
                 std::cout << "[+] Updated filterall float range to +/-" << newRange << ".\n" << std::flush;
-            }
+            } else if (cmd == "scope") {
+                if (args.size() < 2) {
+                    std::cout << "[-] Usage: scope <2|4|8> <value> [stride] [max_results]\n"
+                            << "    Example: scope 4 100\n"
+                            << "    Example: scope 4 12.5f 4 1000\n"
+                            << "    Example: scope 8 0x7ff000000000\n";
+                    continue;
+                }
+
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
+
+                Scope::ScanOptions opts{};
+                if (args[0] == "2") {
+                    opts.width = Scope::ByteWidth::Bytes2;
+                } else if (args[0] == "4") {
+                    opts.width = Scope::ByteWidth::Bytes4;
+                } else if (args[0] == "8") {
+                    opts.width = Scope::ByteWidth::Bytes8;
+                } else {
+                    std::cout << "[-] Invalid byte width '" << args[0] << "' (use 2, 4, or 8).\n";
+                    continue;
+                }
+
+                uint64_t rawNeedle = 0;
+                if (!Scope::ParseValueForWidth(args[1], opts.width, rawNeedle)) {
+                    std::cout << "[-] Invalid target value '" << args[1] << "' for " << args[0] << "-byte width.\n";
+                    continue;
+                }
+
+                if (args.size() >= 3) {
+                    try {
+                        size_t idx = 0;
+                        opts.stride = static_cast<size_t>(std::stoull(args[2], &idx, 0));
+                        if (idx != args[2].size() || opts.stride == 0) {
+                            std::cout << "[-] Invalid stride '" << args[2] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
+                        std::cout << "[-] Invalid stride '" << args[2] << "'.\n";
+                        continue;
+                    }
+                }
+
+                if (args.size() >= 4) {
+                    try {
+                        size_t idx = 0;
+                        opts.maxResults = static_cast<size_t>(std::stoull(args[3], &idx, 0));
+                        if (idx != args[3].size()) {
+                            std::cout << "[-] Invalid max_results '" << args[3] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
+                        std::cout << "[-] Invalid max_results '" << args[3] << "'.\n";
+                        continue;
+                    }
+                }
+
+                std::cout << "[*] Scanning process memory (" << args[0] << "-byte, raw=0x"
+                        << std::hex << rawNeedle << std::dec << ")...\n" << std::flush;
+
+                Scope::ScanReport report = Scope::SearchProcessMemoryNative(hProcess, rawNeedle, opts);
+                if (!report.success) {
+                    std::cout << "[-] Memory scan failed.\n";
+                    continue;
+                }
+
+                std::cout << "[+] Scanned " << report.regionsScanned << " region(s) ("
+                        << report.bytesScanned << " bytes). Found "
+                        << report.matches.size() << " match(es)"
+                        << (report.truncated ? " [truncated]" : "") << ":\n";
+
+                const size_t previewCount = std::min<size_t>(report.matches.size(), 25);
+                for (size_t i = 0; i < previewCount; ++i) {
+                    std::cout << "    0x" << std::hex << report.matches[i].address
+                            << " (raw: 0x" << report.matches[i].rawValue << ")"
+                            << std::dec << "\n";
+                }
+        }
     } // while true
     
         // Clean up process handle on exit
         ProcessHelper::CloseHandleNative(hProcess);
         return 0;
-} //\
+} //\ StartInteractiveShell
