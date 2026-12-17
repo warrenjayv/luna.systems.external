@@ -47,6 +47,7 @@ struct ScanOptions {
     size_t stride = 0;          // 0 defaults to static_cast<size_t>(width)
     size_t maxResults = 50000;  // Safety cap against huge result sets
     bool includeExecutable = true;
+    std::string searchValueLabel; // Optional display text for [value searched]
 }; //\ ScanOptions
 
 struct MatchEntry {
