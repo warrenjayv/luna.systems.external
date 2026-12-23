@@ -952,90 +952,135 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
                 ProcessHelper::SetFilterAllMaxFloatRange(newRange);
                 std::cout << "[+] Updated filterall float range to +/-" << newRange << ".\n" << std::flush;
             } else if (cmd == "scope") {
-            if (args.size() < 2) {
-                std::cout << "[-] Usage: scope <2|4|8> <value> [stride] [max_results]\n"
-                          << "    Example: scope 4 100\n"
-                          << "    Example: scope 4 12.5f 4 1000\n"
-                          << "    Example: scope 8 0x7ff000000000\n";
-                continue;
-            }
+                if (args.size() < 2) {
+                    std::cout << "[-] Usage: scope <2|4|8> <value> [stride] [max_results]\n"
+                            << "    Example: scope 4 100\n"
+                            << "    Example: scope 4 12.5f 4 1000\n"
+                            << "    Example: scope 8 0x7ff000000000\n";
+                    continue;
+                }
 
-            if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
-                std::cout << "[-] No target process attached.\n";
-                continue;
-            }
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
 
-            Scope::ScanOptions opts{};
-            if (args[0] == "2") {
-                opts.width = Scope::ByteWidth::Bytes2;
-            } else if (args[0] == "4") {
-                opts.width = Scope::ByteWidth::Bytes4;
-            } else if (args[0] == "8") {
-                opts.width = Scope::ByteWidth::Bytes8;
-            } else {
-                std::cout << "[-] Invalid byte width '" << args[0] << "' (use 2, 4, or 8).\n";
-                continue;
-            }
+                Scope::ScanOptions opts{};
+                if (args[0] == "2") {
+                    opts.width = Scope::ByteWidth::Bytes2;
+                } else if (args[0] == "4") {
+                    opts.width = Scope::ByteWidth::Bytes4;
+                } else if (args[0] == "8") {
+                    opts.width = Scope::ByteWidth::Bytes8;
+                } else {
+                    std::cout << "[-] Invalid byte width '" << args[0] << "' (use 2, 4, or 8).\n";
+                    continue;
+                }
 
-            uint64_t rawNeedle = 0;
-            if (!Scope::ParseValueForWidth(args[1], opts.width, rawNeedle)) {
-                std::cout << "[-] Invalid target value '" << args[1] << "' for " << args[0] << "-byte width.\n";
-                continue;
-            }
-            opts.searchValueLabel = args[1];
+                uint64_t rawNeedle = 0;
+                if (!Scope::ParseValueForWidth(args[1], opts.width, rawNeedle)) {
+                    std::cout << "[-] Invalid target value '" << args[1] << "' for " << args[0] << "-byte width.\n";
+                    continue;
+                }
+                opts.searchValueLabel = args[1];
 
-            if (args.size() >= 3) {
-                try {
-                    size_t idx = 0;
-                    opts.stride = static_cast<size_t>(std::stoull(args[2], &idx, 0));
-                    if (idx != args[2].size() || opts.stride == 0) {
+                if (args.size() >= 3) {
+                    try {
+                        size_t idx = 0;
+                        opts.stride = static_cast<size_t>(std::stoull(args[2], &idx, 0));
+                        if (idx != args[2].size() || opts.stride == 0) {
+                            std::cout << "[-] Invalid stride '" << args[2] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
                         std::cout << "[-] Invalid stride '" << args[2] << "'.\n";
                         continue;
                     }
-                } catch (...) {
-                    std::cout << "[-] Invalid stride '" << args[2] << "'.\n";
-                    continue;
                 }
-            }
 
-            if (args.size() >= 4) {
-                try {
-                    size_t idx = 0;
-                    opts.maxResults = static_cast<size_t>(std::stoull(args[3], &idx, 0));
-                    if (idx != args[3].size()) {
+                if (args.size() >= 4) {
+                    try {
+                        size_t idx = 0;
+                        opts.maxResults = static_cast<size_t>(std::stoull(args[3], &idx, 0));
+                        if (idx != args[3].size()) {
+                            std::cout << "[-] Invalid max_results '" << args[3] << "'.\n";
+                            continue;
+                        }
+                    } catch (...) {
                         std::cout << "[-] Invalid max_results '" << args[3] << "'.\n";
                         continue;
                     }
-                } catch (...) {
-                    std::cout << "[-] Invalid max_results '" << args[3] << "'.\n";
+                }
+
+                std::cout << "[*] Scanning process memory (" << args[0] << "-byte, raw=0x"
+                        << std::hex << rawNeedle << std::dec << ")...\n" << std::flush;
+
+                Scope::ScanReport report = Scope::SearchProcessMemoryNative(hProcess, rawNeedle, opts);
+                if (!report.success) {
+                    std::cout << "[-] Memory scan failed.\n";
                     continue;
                 }
-            }
 
-            std::cout << "[*] Scanning process memory (" << args[0] << "-byte, raw=0x"
-                      << std::hex << rawNeedle << std::dec << ")...\n" << std::flush;
+                std::cout << "[+] Scanned " << report.regionsScanned << " region(s) ("
+                        << report.bytesScanned << " bytes). Found "
+                        << report.matches.size() << " match(es)"
+                        << (report.truncated ? " [truncated]" : "") << ":\n";
 
-            Scope::ScanReport report = Scope::SearchProcessMemoryNative(hProcess, rawNeedle, opts);
-            if (!report.success) {
-                std::cout << "[-] Memory scan failed.\n";
-                continue;
-            }
+                const size_t previewCount = (std::min)(report.matches.size(), static_cast<size_t>(25));
+                for (size_t i = 0; i < previewCount; ++i) {
+                    std::cout << "    0x" << std::hex << report.matches[i].address
+                            << " (raw: 0x" << report.matches[i].rawValue << ")"
+                            << std::dec << "\n";
+                }
+            } //\  scope
 
-            std::cout << "[+] Scanned " << report.regionsScanned << " region(s) ("
-                      << report.bytesScanned << " bytes). Found "
-                      << report.matches.size() << " match(es)"
-                      << (report.truncated ? " [truncated]" : "") << ":\n";
+            else if (cmd == "next") {
+                if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                    std::cout << "[-] No target process attached.\n";
+                    continue;
+                }
 
-            const size_t previewCount = (std::min)(report.matches.size(), static_cast<size_t>(25));
-            for (size_t i = 0; i < previewCount; ++i) {
-                std::cout << "    0x" << std::hex << report.matches[i].address
-                          << " (raw: 0x" << report.matches[i].rawValue << ")"
-                          << std::dec << "\n";
-            }
-        } //\  scope
+                if (!Scope::HasActiveScopeSession()) {
+                    std::cout << "[-] No active scope session. Run 'scope <2|4|8> <value>' first.\n";
+                    continue;
+                }
+
+                Scope::FilterMode mode = Scope::FilterMode::Changed;
+                if (!args.empty()) {
+                    if (args[0] == "changed") {
+                        mode = Scope::FilterMode::Changed;
+                    } else if (args[0] == "unchanged") {
+                        mode = Scope::FilterMode::Unchanged;
+                    } else if (args[0] == "inc" || args[0] == "increased") {
+                        mode = Scope::FilterMode::Increased;
+                    } else if (args[0] == "dec" || args[0] == "decreased") {
+                        mode = Scope::FilterMode::Decreased;
+                    } else {
+                        std::cout << "[-] Usage: next [changed|unchanged|increased|decreased]\n";
+                        continue;
+                    }
+                }
+
+                Scope::NextScanResult res = Scope::NextScanNative(hProcess, mode, 50000);
+                if (!res.success) {
+                    std::cout << "[-] Next scan failed.\n";
+                    continue;
+                }
+
+                std::cout << "[+] Filtered " << res.previousCount << " -> " << res.entries.size()
+                        << " candidate(s) (unreadable: " << res.unreadableCount << ")\n";
+
+                const size_t previewCount = (std::min)(res.entries.size(), static_cast<size_t>(25));
+                for (size_t i = 0; i < previewCount; ++i) {
+                    const auto& e = res.entries[i];
+                    std::cout << "    0x" << std::hex << e.address
+                            << " : 0x" << e.previousValue << " -> 0x" << e.currentValue
+                            << std::dec << "\n";
+                }
+            } //\ next
     } // while true
     
-        // Clean up process handle on exit
-        ProcessHelper::CloseHandleNative(hProcess);
-        return 0;
+    // Clean up process handle on exit
+    ProcessHelper::CloseHandleNative(hProcess);
+    return 0;
 } //\ StartInteractiveShell

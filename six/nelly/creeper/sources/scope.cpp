@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -21,6 +22,14 @@ namespace Scope {
         constexpr ULONG kProcessBasicInformation = 0;
         constexpr ULONG kMemoryBasicInformation = 0;
         constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+
+        struct ScopeSession {
+            std::mutex mutex;
+            bool active = false;
+            ByteWidth width = ByteWidth::Bytes4;
+            std::string searchValueLabel;
+            std::vector<MatchEntry> candidates;
+        };
 
         struct NativeProcessBasicInfo {
             NTSTATUS ExitStatus;
@@ -48,6 +57,37 @@ namespace Scope {
             pfnNtQueryInformationProcess QueryInformationProcess = nullptr;
             bool valid = false;
         }; //\ NativeApis
+
+        ScopeSession g_scopeSession;
+
+        bool MatchesFilter(FilterMode mode, ByteWidth width, uint64_t prevVal, uint64_t curVal) {
+            if (prevVal == curVal) {
+                return mode == FilterMode::Unchanged;
+            }
+            if (mode == FilterMode::Changed) {
+                return true;
+            }
+            if (mode == FilterMode::Unchanged) {
+                return false;
+            }
+
+            // Compare signed integers for Increased / Decreased (handles 2, 4, and 8-byte two's complement)
+            auto toSigned = [width](uint64_t v) -> int64_t {
+                switch (width) {
+                    case ByteWidth::Bytes2:
+                        return static_cast<int16_t>(v & 0xFFFFULL);
+                    case ByteWidth::Bytes4:
+                        return static_cast<int32_t>(v & 0xFFFFFFFFULL);
+                    case ByteWidth::Bytes8:
+                    default:
+                        return static_cast<int64_t>(v);
+                }
+            };
+
+            const int64_t prevS = toSigned(prevVal);
+            const int64_t curS = toSigned(curVal);
+            return (mode == FilterMode::Increased) ? (curS > prevS) : (curS < prevS);
+        } //\ MatchesFilter
 
         NativeApis ResolveNativeApis() {
             NativeApis apis;
@@ -224,6 +264,97 @@ namespace Scope {
 
     } //\ namespace
 
+    bool HasActiveScopeSession() {
+        std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+        return g_scopeSession.active && !g_scopeSession.candidates.empty();
+    }
+
+    size_t GetScopeSessionCount() {
+        std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+        return g_scopeSession.active ? g_scopeSession.candidates.size() : 0;
+    }
+
+    void ClearScopeSession() {
+        std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+        g_scopeSession.active = false;
+        g_scopeSession.candidates.clear();
+        g_scopeSession.searchValueLabel.clear();
+    }
+
+    NextScanResult NextScanNative(HANDLE hProcess, FilterMode mode, size_t maxResults) {
+        NextScanResult result;
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+            return result;
+        }
+
+        NativeApis apis = ResolveNativeApis();
+        if (!apis.valid) {
+            return result;
+        }
+
+        std::vector<MatchEntry> snapshot;
+        ByteWidth width = ByteWidth::Bytes4;
+        {
+            std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+            if (!g_scopeSession.active || g_scopeSession.candidates.empty()) {
+                return result;
+            }
+            snapshot = g_scopeSession.candidates;
+            width = g_scopeSession.width;
+        }
+
+        const size_t widthBytes = static_cast<size_t>(width);
+        result.previousCount = snapshot.size();
+
+        std::vector<MatchEntry> nextCandidates;
+        nextCandidates.reserve(snapshot.size() / 2);
+
+        for (const auto& prev : snapshot) {
+            uint8_t rawBuf[8] = {0};
+            SIZE_T bytesRead = 0;
+
+            NTSTATUS status = apis.ReadVirtualMemory(
+                hProcess,
+                reinterpret_cast<PVOID>(prev.address),
+                rawBuf,
+                widthBytes,
+                &bytesRead
+            );
+
+            if (!NT_SUCCESS(status) || bytesRead < widthBytes) {
+                ++result.unreadableCount;
+                continue;
+            }
+
+            const uint64_t curVal = MaskToWidth(ReadWidthFromBuffer(rawBuf, width), width);
+            if (MatchesFilter(mode, width, prev.rawValue, curVal)) {
+                result.entries.push_back(NextMatchEntry{
+                    prev.address,
+                    prev.rawValue,
+                    curVal,
+                    prev.protect
+                });
+
+                MatchEntry updated = prev;
+                updated.rawValue = curVal;
+                nextCandidates.push_back(updated);
+
+                if (maxResults > 0 && result.entries.size() >= maxResults) {
+                    break;
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+            g_scopeSession.candidates = std::move(nextCandidates);
+            g_scopeSession.active = !g_scopeSession.candidates.empty();
+        }
+
+        result.success = true;
+        return result;
+    } //\ NextScanNative
+
     bool ParseValueForWidth(const std::string& text, ByteWidth width, uint64_t& outRawValue) {
         std::string s = TrimWhitespace(text);
         if (s.empty()) {
@@ -393,5 +524,6 @@ namespace Scope {
         AppendScopeLogToFile(report, rawValue, options);
         return report;
     } //\ SearchProcessMemoryNative
+    
 
 } // namespace Scope

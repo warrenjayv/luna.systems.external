@@ -8,6 +8,7 @@
 #include <cstdint>
 
 namespace Conjure {
+
     struct RangeRecord {
         uintptr_t startAddress;
         uintptr_t endAddress;
