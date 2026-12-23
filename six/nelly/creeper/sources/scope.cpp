@@ -228,6 +228,30 @@ namespace Scope {
             return maxNum + 1;
         } //\ GetNextScopeNumber
 
+        std::string FormatBinary(uint64_t val, ByteWidth width) 
+        {
+            const size_t bits = static_cast<size_t>(width) * 8;
+            std::string out(bits, '0');
+            for (size_t i = 0; i < bits; ++i) {
+                if ((val >> (bits - 1 - i)) & 1ULL) {
+                    out[i] = '1';
+                }
+            }
+            return out;
+        } //\ FormatBinary
+
+        int64_t ToSignedWidth(uint64_t val, ByteWidth width) {
+            switch (width) {
+                case ByteWidth::Bytes2:
+                    return static_cast<int16_t>(val & 0xFFFFULL);
+                case ByteWidth::Bytes4:
+                    return static_cast<int32_t>(val & 0xFFFFFFFFULL);
+                case ByteWidth::Bytes8:
+                default:
+                    return static_cast<int64_t>(val);
+            }
+        } //\ ToSignedWidth
+
         void AppendScopeLogToFile(const ScanReport& report, uint64_t rawValue, const ScanOptions& options) {
             std::error_code ec;
             fs::path logPath = fs::path("config") / "scopes";
@@ -256,8 +280,13 @@ namespace Scope {
                 << (report.truncated ? ", truncated" : "") << ")\n";
 
             for (const auto& m : report.matches) {
+                const uint64_t masked = MaskToWidth(m.rawValue, options.width);
                 out << "  0x" << std::hex << std::nouppercase << m.address
-                    << " (raw: 0x" << m.rawValue << ")\n" << std::dec;
+                    << " | hex: 0x" << masked
+                    << std::dec
+                    << " | dec: " << masked
+                    << " (signed: " << ToSignedWidth(masked, options.width) << ")"
+                    << " | bin: 0b" << FormatBinary(masked, options.width) << "\n";
             }
             out << "\n";
         } //\ AppendScopeLogToFile
@@ -525,5 +554,4 @@ namespace Scope {
         return report;
     } //\ SearchProcessMemoryNative
     
-
 } // namespace Scope
