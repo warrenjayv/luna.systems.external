@@ -1066,18 +1066,19 @@ else if (cmd == "floats" || cmd == "monitorfloats") {
                     std::cout << "[-] Next scan failed.\n";
                     continue;
                 }
-
+                
                 std::cout << "[+] Filtered " << res.previousCount << " -> " << res.entries.size()
                         << " candidate(s) (unreadable: " << res.unreadableCount << ")\n";
 
+                const Scope::ByteWidth sessionWidth = Scope::GetScopeSessionWidth();
                 const size_t previewCount = (std::min)(res.entries.size(), static_cast<size_t>(25));
                 for (size_t i = 0; i < previewCount; ++i) {
                     const auto& e = res.entries[i];
-                    std::cout << "    0x" << std::hex << e.address
-                            << " : 0x" << e.previousValue << " -> 0x" << e.currentValue
-                            << std::dec << "\n";
+                    std::cout << "    0x" << std::hex << std::nouppercase << e.address << std::dec << "\n"
+                              << "      prev -> " << Scope::FormatValueFormats(e.previousValue, sessionWidth) << "\n"
+                              << "      curr -> " << Scope::FormatValueFormats(e.currentValue, sessionWidth) << "\n";
                 }
-            } //\ next
+            } //\ next //\ next
     } // while true
     
     // Clean up process handle on exit

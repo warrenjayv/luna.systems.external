@@ -98,4 +98,7 @@ namespace Scope {
     // Scans entire readable user-space memory of hProcess using NtQueryVirtualMemory and NtReadVirtualMemory.
     ScanReport SearchProcessMemoryNative(HANDLE hProcess, uint64_t rawValue, const ScanOptions& options = {});
 
+    std::string FormatValueFormats(uint64_t rawValue, ByteWidth width);
+    ByteWidth GetScopeSessionWidth(); // Optional: so `next` knows whether to print 16, 32, or 64 bits
+
 } // namespace Scope

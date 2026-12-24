@@ -303,12 +303,39 @@ namespace Scope {
         return g_scopeSession.active ? g_scopeSession.candidates.size() : 0;
     }
 
+    ByteWidth GetScopeSessionWidth() 
+    {
+        std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+        return g_scopeSession.width;
+    }
+
+
     void ClearScopeSession() {
         std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
         g_scopeSession.active = false;
         g_scopeSession.candidates.clear();
         g_scopeSession.searchValueLabel.clear();
     }
+
+    std::string FormatValueFormats(uint64_t rawValue, ByteWidth width) 
+    {
+        const uint64_t masked = MaskToWidth(rawValue, width);
+        const size_t bits = static_cast<size_t>(width) * 8;
+
+        std::string bin(bits, '0');
+        for (size_t i = 0; i < bits; ++i) {
+            if ((masked >> (bits - 1 - i)) & 1ULL) {
+                bin[i] = '1';
+            }
+        }
+
+        std::ostringstream oss;
+        oss << "hex: 0x" << std::hex << std::nouppercase << masked
+            << " | dec: " << std::dec << masked
+            << " (signed: " << ToSignedWidth(masked, width) << ")"
+            << " | bin: 0b" << bin;
+        return oss.str();
+    } //\ FormatValueFormats
 
     NextScanResult NextScanNative(HANDLE hProcess, FilterMode mode, size_t maxResults) {
         NextScanResult result;
@@ -531,6 +558,15 @@ namespace Scope {
                             if (options.maxResults > 0 && report.matches.size() >= options.maxResults) {
                                 report.truncated = true;
                                 report.success = true;
+
+                                {
+                                    std::lock_guard<std::mutex> lock(g_scopeSession.mutex);
+                                    g_scopeSession.active = !report.matches.empty();
+                                    g_scopeSession.width = options.width;
+                                    g_scopeSession.searchValueLabel = options.searchValueLabel;
+                                    g_scopeSession.candidates = report.matches;
+                                }
+                                
                                 AppendScopeLogToFile(report, rawValue, options);
                                 return report;
                             }
