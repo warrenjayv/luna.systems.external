@@ -11,4 +11,5 @@ int main(int argc, char* argv[]) {
 
     DWORD targetPid = static_cast<DWORD>(std::stoul(argv[1]));
     return CommandHandler::StartInteractiveShell(targetPid);
+    
 }

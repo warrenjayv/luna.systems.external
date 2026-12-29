@@ -13,50 +13,58 @@
 #include <cstring>
 #include <cmath>
 
-void CommandHandler::PrintUsage(const char* /*programName*/) {
-    std::cout << "\n[+] Available Interactive Commands:\n"
-              << " pipe <pipe_name>                              - Create a custom named pipe for data streaming\n"
-              << " connect <IP> <Port>                           - Connect to a remote server for data streaming\n"
-              << " disconnect                                    - Disconnect from the remote server\n"
-              << " sendtest <num_samples>                        - Send test samples to the connected server\n"
-              << " getbase                                       - Get remote process base address\n"
-              << " modules                                       - List all loaded modules and base addresses\n" 
-              << " readaddr <HexAddress> [Size]                  - Read specific memory address\n"
-              << " readmem <StartHex> <FinishHex> [IP] [Port]    - Read memory range and dump\n"
-              << " readfloat <HexAddress> [Count] [Filename]     - Read and parse memory as floats/doubles and dump\n"
-              << " heaps                                         - List all heaps in the target process\n" 
-              << " monitor pty<n>                                - Stream floating registers live to PTY target (e.g. monitor pty1)\n"
-              << " stopmonitor                                   - Stop the floating register monitor\n"
-              << " floats <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Monitor a memory range for float values and log to file\n"
-              << " maxfloatrange <max_float>                     - Set the maximum float range for filterall and refilter operations\n"
-              << " filter <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Filter a memory range for float values and log to file\n"
-              << " filterall <pty target> [interval_ms] [stride] \n  - Continuously filter the entire process memory for float values and log to file\n"
-              << " refilter <stride>                             - Refilter the entire process memory for float values and log to file\n"
-              << " stopfloats                                    - Stop the float range monitor\n"
-              << " stopfilter                                    - Stop the float filter\n"
-              << " stopfilterall                                 - Stop the continuous float filter\n"
-              << " scanfloat <min_float> <max_float> [output_file] [stride] \n  - Scan entire user-space memory for floats in range\n"
-              << " pid <NewPID>                                  - Switch to a different target PID\n"
-              << " memmap [Filename]                             - Print memory map of the target process and optionally save to file\n"
-              << " save <key> <start_hex> <end_hex>              - Save an address range to the central registry by key\n"
-              << " getrange <key>                                - Retrieve a saved address range by key\n"
-              << " findreg <hex_address_or_key>                  - Find register offsets pointing to a specific address\n"
-              << " ptr <hex_address_or_key>                      - Scan for static pointers pointing to a specific address\n"
-              << " slot <slot_number> <pty_target> [interval_ms] - Start sending a saved slot of addresses to the PTY target\n"
-              << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
-              << " stopbatch                                     - Stop the batch sender\n"
-              << " batchclear                                    - Clear all saved batches from memory\n"
-              << " rec <hex_key>                                 - Save a keyed address record to config/records/<key>.rec\n"
-              << " recall                                        - Start the recall float monitor\n"
-              << " stoprecall                                    - Stop the recall float monitor\n"
-              << " sigsave <key> <hex_address>                   - Save a signature of bytes around a target address to config/records/<key>.sig\n"
-              << " sigpull <key> <pty_target> [interval_ms]      - Pull a saved signature and start monitoring the live address\n"
-              << " stopsig                                       - Stop the signature monitor\n"
-              << " scope <2|4|8> <value> <stride> [max_results] [include_executable] \n  - Scan entire user-space memory for a specific value\n"
-              << " exit                                          - Close handle and exit session\n\n";
+void CommandHandler::PrintUsage(const char* name) {
+    if (strcmp(name, "nelly1") == 0) {
+        std::cout << "[+] special commands:\n";
+    } else if (strcmp(name, "nelly2") == 0){    
+        std::cout << "\n[+] Available Interactive Commands:\n"
+                << " help1                                         - Show this help message\n"
+                << " pipe <pipe_name>                              - Create a custom named pipe for data streaming\n"
+                << " connect <IP> <Port>                           - Connect to a remote server for data streaming\n"
+                << " disconnect                                    - Disconnect from the remote server\n"
+                << " sendtest <num_samples>                        - Send test samples to the connected server\n"
+                << " getbase                                       - Get remote process base address\n"
+                << " modules                                       - List all loaded modules and base addresses\n" 
+                << " readaddr <HexAddress> [Size]                  - Read specific memory address\n"
+                << " readmem <StartHex> <FinishHex> [IP] [Port]    - Read memory range and dump\n"
+                << " readfloat <HexAddress> [Count] [Filename]     - Read and parse memory as floats/doubles and dump\n"
+                << " heaps                                         - List all heaps in the target process\n" 
+                << " monitor pty<n>                                - Stream floating registers live to PTY target (e.g. monitor pty1)\n"
+                << " stopmonitor                                   - Stop the floating register monitor\n"
+                << " floats <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Monitor a memory range for float values and log to file\n"
+                << " maxfloatrange <max_float>                     - Set the maximum float range for filterall and refilter operations\n"
+                << " filter <pty target> <start_address> <end_address> [interval_ms] [stride] \n  - Filter a memory range for float values and log to file\n"
+                << " filterall <pty target> [interval_ms] [stride] \n  - Continuously filter the entire process memory for float values and log to file\n"
+                << " refilter <stride>                             - Refilter the entire process memory for float values and log to file\n"
+                << " stopfloats                                    - Stop the float range monitor\n"
+                << " stopfilter                                    - Stop the float filter\n"
+                << " stopfilterall                                 - Stop the continuous float filter\n"
+                << " scanfloat <min_float> <max_float> [output_file] [stride] \n  - Scan entire user-space memory for floats in range\n"
+                << " pid <NewPID>                                  - Switch to a different target PID\n"
+                << " memmap [Filename]                             - Print memory map of the target process and optionally save to file\n"
+                << " save <key> <start_hex> <end_hex>              - Save an address range to the central registry by key\n"
+                << " getrange <key>                                - Retrieve a saved address range by key\n"
+                << " findreg <hex_address_or_key>                  - Find register offsets pointing to a specific address\n"
+                << " ptr <hex_address_or_key>                      - Scan for static pointers pointing to a specific address\n"
+                << " slot <slot_number> <pty_target> [interval_ms] - Start sending a saved slot of addresses to the PTY target\n"
+                << " batch <batch_number> <pty_target> [interval_ms] \n   - Start sending a saved batch of addresses to the PTY target\n"
+                << " stopbatch                                     - Stop the batch sender\n"
+                << " batchclear                                    - Clear all saved batches from memory\n"
+                << " rec <hex_key>                                 - Save a keyed address record to config/records/<key>.rec\n"
+                << " recall                                        - Start the recall float monitor\n"
+                << " stoprecall                                    - Stop the recall float monitor\n"
+                << " sigsave <key> <hex_address>                   - Save a signature of bytes around a target address to config/records/<key>.sig\n"
+                << " sigpull <key> <pty_target> [interval_ms]      - Pull a saved signature and start monitoring the live address\n"
+                << " stopsig                                       - Stop the signature monitor\n"
+                << " scope <2|4|8> <value> <stride> [max_results] [include_executable] \n  - Scan entire user-space memory for a specific value\n"
+                << " exit                                          - Close handle and exit session\n\n";
+        }
 }
 
 int CommandHandler::StartInteractiveShell(DWORD targetPid) {
+    
+    //\ INITIALIZATION 
+
     std::cout << "[*] Attaching to target PID " << targetPid << "...\n";
     HANDLE hProcess = ProcessHelper::OpenProcessRead(targetPid);
     
@@ -69,6 +77,8 @@ int CommandHandler::StartInteractiveShell(DWORD targetPid) {
 
     std::string line;
     while (true) {
+  
+        //\ get command 
         std::cout << "nelly[PID:" << targetPid << "]> ";
         if (!std::getline(std::cin, line)) break;
         if (line.empty()) continue;
@@ -84,12 +94,17 @@ int CommandHandler::StartInteractiveShell(DWORD targetPid) {
             args.push_back(arg);
         }
 
+        //\  aeon 1  /\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+
         if (cmd == "exit") {
             std::cout << "[*] Closing handle and exiting...\n";
             break;
         } 
-        else if (cmd == "help" || cmd == "?") {
-            PrintUsage("nelly");
+        else if (cmd == "help" ) {
+            PrintUsage("nelly1");
+        }
+        else if (cmd == "help1" || cmd == "?") {
+            PrintUsage("nelly2");
         }
         else if (cmd == "pid") {
             if (args.empty()) {
