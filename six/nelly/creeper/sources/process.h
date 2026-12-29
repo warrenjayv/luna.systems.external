@@ -1,9 +1,37 @@
 #pragma once
 #include <windows.h>
 #include <string>
-#include <string>
 #include <vector>
 #include <chrono>
+#include <atomic>
+
+struct TransformSignatureThresholds {
+    float quatMin = -1.0f;
+    float quatMax = 1.0f;
+    float posMin  = -3000.0f;
+    float posMax  = 3000.0f;
+    float scaleMinExclusive = 0.0f; // Rejects 0 and negative values
+    float scaleMax = 10.0f;
+    size_t stride = 4;              // 4-byte float alignment; 1 for unaligned
+    size_t maxMatches = 10000;
+    bool includeExecutable = false;
+}; //\ TransformSignatureThresholds
+
+struct TransformSignatureMatch {
+    uintptr_t address = 0;
+    float rot[4]{};   // x, y, z, w
+    float pos[3]{};   // x, y, z
+    float scale[3]{}; // x, y, z
+    ULONG protect = 0;
+}; //\ TransformSignatureMatch
+
+struct TransformScanStatus {
+    std::atomic<bool> running{false};
+    std::atomic<bool> cancelRequested{false};
+    std::atomic<size_t> regionsScanned{0};
+    std::atomic<size_t> bytesScanned{0};
+    std::atomic<size_t> matchesFound{0};
+}; //\ TransformScanStatus
 
 namespace ProcessHelper {
 
@@ -52,5 +80,13 @@ namespace ProcessHelper {
     bool IsRecallFloatMonitorRunning();
     float GetFilterAllMaxFloatRange();
     void SetFilterAllMaxFloatRange(float maxRange);
+    void SetTransformThresholds(const TransformSignatureThresholds& thresholds);
+    TransformSignatureThresholds GetTransformThresholds();
+    void SetTransformPosBounds(float minVal, float maxVal);
+    void SetTransformScaleMax(float maxVal);
+    bool StartTransformSignatureWorker(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs);
+    void StopTransformSignatureWorker(TransformScanStatus& status);
+    std::vector<TransformSignatureMatch> ScanTransformSignaturesNative(HANDLE hProcess, const TransformSignatureThresholds& thresholds, TransformScanStatus& status);
+
     
 }

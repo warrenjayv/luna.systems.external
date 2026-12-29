@@ -30,6 +30,10 @@
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
 #endif
 
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
+
 // Function pointer signatures for NT native APIs
 typedef NTSTATUS(NTAPI* pfnNtOpenProcess)(
     PHANDLE ProcessHandle,
@@ -139,6 +143,75 @@ std::atomic<bool> g_isRecallFloatMonitorRunning{false};
 std::thread g_recallFloatMonitorThread;
 std::mutex g_recallFloatMonitorMutex;
 std::atomic<float> g_filterAllMaxFloatRange{1000.0f};
+std::mutex g_thresholdMutex;
+TransformSignatureThresholds g_thresholds{};
+std::mutex g_workerMutex;
+std::thread g_workerThread;
+
+
+bool IsReadableRegion(ULONG protect, bool includeExecutable) {
+    if ((protect & PAGE_NOACCESS) != 0 || (protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const ULONG base = protect & 0xFF;
+    const bool data = (base == PAGE_READONLY) || (base == PAGE_READWRITE) || (base == PAGE_WRITECOPY);
+    const bool exec = (base == PAGE_EXECUTE_READ) || (base == PAGE_EXECUTE_READWRITE) ||
+                      (base == PAGE_EXECUTE_WRITECOPY);
+    return data || (includeExecutable && exec);
+}
+
+bool InFiniteRange(float v, float lo, float hi) {
+    return std::isfinite(v) && (v >= lo) && (v <= hi);
+}
+
+#pragma pack(push, 1)
+struct RawTransform40 {
+    float rot[4];   // 16 bytes (x, y, z, w)
+    float pos[3];   // 12 bytes (x, y, z)
+    float scale[3]; // 12 bytes (x, y, z)
+};
+
+#pragma pack(pop)
+static_assert(sizeof(RawTransform40) == 40, "Transform signature must be 40 bytes");
+
+constexpr ULONG kMemBasicInfoClass = 0;
+
+bool MatchesTransform40(const RawTransform40& block, const TransformSignatureThresholds& t) {
+    for (int i = 0; i < 4; ++i) {
+        if (!InFiniteRange(block.rot[i], t.quatMin, t.quatMax)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!InFiniteRange(block.pos[i], t.posMin, t.posMax)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const float s = block.scale[i];
+        if (!std::isfinite(s) || s <= t.scaleMinExclusive || s > t.scaleMax) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct NativeMemBasicInfo {
+    PVOID BaseAddress;
+    PVOID AllocationBase;
+    ULONG AllocationProtect;
+    USHORT PartitionId;
+    SIZE_T RegionSize;
+    ULONG State;
+    ULONG Protect;
+    ULONG Type;
+};
+
+using pfnNtQueryVirtualMemoryLocal = NTSTATUS(NTAPI*)(
+    HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+using pfnNtReadVirtualMemoryLocal = NTSTATUS(NTAPI*)(
+    HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+
 
 void JoinBatchSenderIfNeeded() {
     if (g_batchSenderThread.joinable()) {
@@ -2950,6 +3023,167 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     float GetFilterAllMaxFloatRange() {
         return g_filterAllMaxFloatRange.load(std::memory_order_relaxed);
     } //\ GetFilterAllMaxFloatRange
+
+    void SetTransformThresholds(const TransformSignatureThresholds& thresholds) {
+        std::lock_guard<std::mutex> lock(g_thresholdMutex);
+        g_thresholds = thresholds;
+    } //\ SetTransformThresholds
+
+    TransformSignatureThresholds GetTransformThresholds() {
+        std::lock_guard<std::mutex> lock(g_thresholdMutex);
+        return g_thresholds;
+    } //\ GetTransformThresholds
+
+    void SetTransformPosBounds(float minVal, float maxVal) {
+        std::lock_guard<std::mutex> lock(g_thresholdMutex);
+        g_thresholds.posMin = minVal;
+        g_thresholds.posMax = maxVal;
+    } //\ SetTransformPosBounds
+
+    void SetTransformScaleMax(float maxVal) {
+        std::lock_guard<std::mutex> lock(g_thresholdMutex);
+        g_thresholds.scaleMax = maxVal;
+    } //\ SetTransformScaleMax
+
+    std::vector<TransformSignatureMatch> ScanTransformSignaturesNative(
+        HANDLE hProcess, const TransformSignatureThresholds& thresholds,
+        TransformScanStatus* status) {
+        std::vector<TransformSignatureMatch> matches;
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+            return matches;
+        }
+
+        HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+        if (!hNtdll) {
+            return matches;
+        }
+
+        auto ntQueryVM = reinterpret_cast<pfnNtQueryVirtualMemoryLocal>(
+            GetProcAddress(hNtdll, "NtQueryVirtualMemory"));
+        auto ntReadVM = reinterpret_cast<pfnNtReadVirtualMemoryLocal>(
+            GetProcAddress(hNtdll, "NtReadVirtualMemory"));
+        if (!ntQueryVM || !ntReadVM) {
+            return matches;
+        }
+
+        const size_t step = (thresholds.stride == 0) ? sizeof(float) : thresholds.stride;
+        uintptr_t addr = 0x10000ULL;
+    #if defined(_WIN64)
+        constexpr uintptr_t kMaxAddr = 0x7FFFFFFFFFFFULL;
+    #else
+        constexpr uintptr_t kMaxAddr = 0x7FFE0000ULL;
+    #endif
+
+        std::vector<uint8_t> buffer(1024 * 1024);
+
+        while (addr < kMaxAddr) {
+            if (status && status->cancelRequested.load(std::memory_order_relaxed)) {
+                break;
+            }
+
+            NativeMemBasicInfo mbi{};
+            SIZE_T retLen = 0;
+            if (!NT_SUCCESS(ntQueryVM(hProcess, reinterpret_cast<PVOID>(addr),
+                                    kMemBasicInfoClass, &mbi, sizeof(mbi), &retLen))) {
+                break;
+            }
+
+            const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const uintptr_t size = static_cast<uintptr_t>(mbi.RegionSize);
+            if (size == 0) {
+                addr += 0x1000ULL;
+                continue;
+            }
+
+            if (mbi.State == MEM_COMMIT && IsReadableRegion(mbi.Protect, thresholds.includeExecutable) &&
+                size >= sizeof(RawTransform40)) {
+                const SIZE_T cap = static_cast<SIZE_T>(
+                    (std::min)(size, static_cast<uintptr_t>(16 * 1024 * 1024)));
+                if (buffer.size() < cap) {
+                    buffer.resize(cap);
+                }
+
+                SIZE_T bytesRead = 0;
+                if (NT_SUCCESS(ntReadVM(hProcess, reinterpret_cast<PVOID>(base),
+                                        buffer.data(), cap, &bytesRead)) &&
+                    bytesRead >= sizeof(RawTransform40)) {
+                    if (status) {
+                        status->regionsScanned.fetch_add(1, std::memory_order_relaxed);
+                        status->bytesScanned.fetch_add(bytesRead, std::memory_order_relaxed);
+                    }
+
+                    const size_t lastOffset = static_cast<size_t>(bytesRead) - sizeof(RawTransform40);
+                    for (size_t off = 0; off <= lastOffset; off += step) {
+                        if (status && status->cancelRequested.load(std::memory_order_relaxed)) {
+                            return matches;
+                        }
+
+                        RawTransform40 candidate{};
+                        std::memcpy(&candidate, buffer.data() + off, sizeof(RawTransform40));
+
+                        if (MatchesTransform40(candidate, thresholds)) {
+                            TransformSignatureMatch m{};
+                            m.address = base + static_cast<uintptr_t>(off);
+                            std::memcpy(m.rot, candidate.rot, sizeof(m.rot));
+                            std::memcpy(m.pos, candidate.pos, sizeof(m.pos));
+                            std::memcpy(m.scale, candidate.scale, sizeof(m.scale));
+                            m.protect = mbi.Protect;
+                            matches.push_back(m);
+
+                            if (status) {
+                                status->matchesFound.store(matches.size(), std::memory_order_relaxed);
+                            }
+                            if (thresholds.maxMatches > 0 && matches.size() >= thresholds.maxMatches) {
+                                return matches;
+                            }
+                        }
+
+                        if (off > lastOffset - step) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const uintptr_t next = base + size;
+            if (next <= addr) {
+                break;
+            }
+            addr = next;
+        }
+
+        return matches;
+    }
+
+    bool StartTransformSignatureWorker(HANDLE hProcess, TransformScanStatus& status,
+                                    std::vector<TransformSignatureMatch>& outMatches) {
+        StopTransformSignatureWorker(status);
+
+        status.cancelRequested.store(false, std::memory_order_relaxed);
+        status.regionsScanned.store(0, std::memory_order_relaxed);
+        status.bytesScanned.store(0, std::memory_order_relaxed);
+        status.matchesFound.store(0, std::memory_order_relaxed);
+        status.running.store(true, std::memory_order_release);
+
+        const TransformSignatureThresholds snapshot = GetTransformThresholds();
+
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        g_workerThread = std::thread([hProcess, snapshot, &status, &outMatches]() {
+            auto found = ScanTransformSignaturesNative(hProcess, snapshot, &status);
+            outMatches = std::move(found);
+            status.running.store(false, std::memory_order_release);
+        });
+        return true;
+    }
+
+    void StopTransformSignatureWorker(TransformScanStatus& status) {
+        status.cancelRequested.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        if (g_workerThread.joinable()) {
+            g_workerThread.join();
+        }
+        status.running.store(false, std::memory_order_release);
+    }
 
 
 } //\ ProcessHelper

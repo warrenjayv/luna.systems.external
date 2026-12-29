@@ -237,7 +237,7 @@ int CommandHandler::StartInteractiveShell(DWORD targetPid) {
         else if (cmd == "stopmonitor") {
             ProcessHelper::StopMonitor();
         }
-else if (cmd == "floats" || cmd == "monitorfloats") {
+        else if (cmd == "floats" || cmd == "monitorfloats") {
             if (args.size() < 3) {
                 std::cout << "[-] Usage: floats <pty_num|/dev/ptyN> <start_hex> <end_hex> [interval_ms] [stride]\n";
                 std::cout << "    Example: floats /dev/pty3 0x22e3002a6d0 0x22e3002a900 100 4\n";
