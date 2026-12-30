@@ -8,9 +8,13 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#define POPEN _popen
+#define PCLOSE _pclose
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#define POPEN popen
+#define PCLOSE pclose
 #endif
 
 namespace Printer {
@@ -49,59 +53,44 @@ size_t ComputeDividerWidth(const TableSpec& spec) {
     }
     total += (spec.columns.size() - 1) * 3; // " | " separators
     return total;
-}
+} //\ ComputeDividerWidth
+
+bool IsSafePtyPath(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    for (char c : path) {
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '/' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+} //\ IsSafePtyPath
 
 bool WriteAllBytes(const std::string& path, const std::string& data) {
     if (data.empty()) {
         return true;
     }
-#if defined(_WIN32)
-    HANDLE hFile = CreateFileA(
-        path.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-    if (hFile == INVALID_HANDLE_VALUE) {
+    if (!IsSafePtyPath(path)) {
         return false;
     }
 
-    size_t totalSent = 0;
-    while (totalSent < data.size()) {
-        DWORD chunk = static_cast<DWORD>(
-            (std::min)(data.size() - totalSent, static_cast<size_t>(65536))
-        );
-        DWORD written = 0;
-        if (!WriteFile(hFile, data.data() + totalSent, chunk, &written, nullptr) || written == 0) {
-            CloseHandle(hFile);
-            return false;
-        }
-        totalSent += written;
-    }
-    CloseHandle(hFile);
-    return true;
-#else
-    int fd = ::open(path.c_str(), O_WRONLY | O_NOCTTY);
-    if (fd < 0) {
+    const std::string shellCmd = "sh -c \"cat > " + path + "\"";
+    FILE* ptyOut = POPEN(shellCmd.c_str(), "wb");
+    if (!ptyOut) {
         return false;
     }
 
-    size_t totalSent = 0;
-    while (totalSent < data.size()) {
-        ssize_t written = ::write(fd, data.data() + totalSent, data.size() - totalSent);
-        if (written <= 0) {
-            ::close(fd);
-            return false;
-        }
-        totalSent += static_cast<size_t>(written);
-    }
-    ::close(fd);
-    return true;
-#endif
-}
+    const size_t written = std::fwrite(data.data(), 1, data.size(), ptyOut);
+    std::fflush(ptyOut);
+    const int rc = PCLOSE(ptyOut);
+
+    return (written == data.size()) && (rc == 0);
+} //\ WriteAllBytes
 
 } // namespace
 
@@ -112,10 +101,10 @@ std::string NormalizeTtyPath(const std::string& channel) {
     if (channel.rfind("/dev/", 0) == 0) {
         return channel;
     }
-    if (channel.rfind("tty", 0) == 0) {
+    if (channel.rfind("pty", 0) == 0) {
         return "/dev/" + channel;
     }
-    return "/dev/tty" + channel;
+    return "/dev/pty" + channel;
 }
 
 std::string FormatFoldedHexKey(uintptr_t address) {
