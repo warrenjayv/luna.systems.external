@@ -3,8 +3,8 @@
 #include "network.h"
 #include "conjure.h"
 #include "scope.h"
+#include "printer.h"
 
-#include <windows.h>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -15,7 +15,10 @@
 
 void CommandHandler::PrintUsage(const char* name) {
     if (strcmp(name, "nelly1") == 0) {
-        std::cout << "[+] special commands:\n";
+        std::cout << "[+] special commands:\n"
+                  << " stx <tty_channel> [interval_ms] [max_matches] - Scan 40-byte transforms & start live monitor\n"
+                  << " stx stop                                      - Stop the transform monitor\n"
+                  << " stx status                                    - Show transform scan/monitor status\n";
     } else if (strcmp(name, "nelly2") == 0){    
         std::cout << "\n[+] Available Interactive Commands:\n"
                 << " help1                                         - Show this help message\n"
@@ -93,8 +96,6 @@ int CommandHandler::StartInteractiveShell(DWORD targetPid) {
         while (ss >> arg) {
             args.push_back(arg);
         }
-
-        //\  aeon 1  /\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
 
         if (cmd == "exit") {
             std::cout << "[*] Closing handle and exiting...\n";
@@ -201,7 +202,74 @@ int CommandHandler::StartInteractiveShell(DWORD targetPid) {
         }
         else if (cmd == "modules") {
             ProcessHelper::PrintProcessModules(hProcess);
-        }
+        } else if (cmd == "stx") {
+            if (!hProcess || hProcess == INVALID_HANDLE_VALUE) {
+                std::cout << "[-] No target process attached.\n";
+                continue;
+            }
+
+            static TransformScanStatus s_transformStatus;
+
+            if (!args.empty() && args[0] == "stop") {
+                ProcessHelper::StopTransformSignatureMonitor(s_transformStatus);
+                std::cout << "[+] Transform monitor stopped.\n";
+                continue;
+            }
+
+            if (!args.empty() && args[0] == "status") {
+                std::cout << "[*] Transform monitor running: "
+                          << (s_transformStatus.running.load(std::memory_order_acquire) ? "yes" : "no")
+                          << " | regions: " << s_transformStatus.regionsScanned.load(std::memory_order_relaxed)
+                          << " | bytes: " << s_transformStatus.bytesScanned.load(std::memory_order_relaxed)
+                          << " | matches: " << s_transformStatus.matchesFound.load(std::memory_order_relaxed)
+                          << "\n";
+                continue;
+            }
+
+            if (args.empty()) {
+                std::cout << "[-] Usage: stx <tty_channel> [interval_ms] [max_matches]\n"
+                          << "           stx stop\n"
+                          << "           stx status\n"
+                          << "    Example: stx tty1 250 1000\n";
+                continue;
+            }
+
+            const std::string ttyChannel = args[0];
+            DWORD intervalMs = 250;
+            size_t maxMatches = 1000;
+
+            try {
+                if (args.size() >= 2) {
+                    intervalMs = static_cast<DWORD>(std::stoul(args[1]));
+                    if (intervalMs < 10) intervalMs = 10;
+                }
+                if (args.size() >= 3) {
+                    maxMatches = static_cast<size_t>(std::stoull(args[2]));
+                }
+            } catch (...) {
+                std::cout << "[-] Invalid numeric argument for interval_ms or max_matches.\n";
+                continue;
+            }
+
+            TransformSignatureThresholds thresholds = ProcessHelper::GetTransformThresholds();
+            thresholds.maxMatches = maxMatches;
+
+            std::cout << "[*] Scanning for 40-byte transform signatures (max=" << maxMatches << ")...\n" << std::flush;
+            auto matches = ProcessHelper::ScanTransformSignaturesNative(hProcess, thresholds, &s_transformStatus);
+
+            if (matches.empty()) {
+                std::cout << "[-] No matching transform signatures found.\n";
+                continue;
+            }
+
+            std::cout << "[+] Found " << matches.size() << " candidate(s). Starting live monitor on "
+                      << ttyChannel << " (interval=" << intervalMs << "ms)...\n";
+
+            if (!ProcessHelper::StartTransformSignatureMonitor(
+                    hProcess, std::move(matches), s_transformStatus, ttyChannel, intervalMs)) {
+                std::cout << "[-] Failed to start transform signature monitor.\n";
+            }
+        } //\ stx
         else if (cmd == "heaps") {
             ProcessHelper::PrintProcessHeaps(hProcess);
         }

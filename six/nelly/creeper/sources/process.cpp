@@ -148,6 +148,8 @@ std::mutex g_thresholdMutex;
 TransformSignatureThresholds g_thresholds{};
 std::mutex g_workerMutex;
 std::thread g_workerThread;
+std::mutex g_stxMTX;
+std::thread g_stxTHRD;
 
 
 bool IsReadableRegion(ULONG protect, bool includeExecutable) {
@@ -3154,7 +3156,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         }
 
         return matches;
-    }
+    } //\ ScanTransformSignaturesNative
 
     bool StartTransformSignatureWorker(HANDLE hProcess, TransformScanStatus& status,
                                     std::vector<TransformSignatureMatch>& outMatches) {
@@ -3175,7 +3177,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             status.running.store(false, std::memory_order_release);
         });
         return true;
-    }
+    } //\ StartTransformSignatureWorker
 
     void StopTransformSignatureWorker(TransformScanStatus& status) {
         status.cancelRequested.store(true, std::memory_order_release);
@@ -3184,7 +3186,130 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             g_workerThread.join();
         }
         status.running.store(false, std::memory_order_release);
-    }
+    } //\ StopTransformSignatureWorker
 
+    void MonitorTransformSignaturesWorker(HANDLE hProcess,
+                                     std::vector<TransformSignatureMatch> candidates,
+                                     TransformScanStatus& status,
+                                     const std::string& ttyChannel,
+                                     DWORD intervalMs) {
+        HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+        auto ntReadVM = hNtdll
+            ? reinterpret_cast<pfnNtReadVirtualMemoryLocal>(GetProcAddress(hNtdll, "NtReadVirtualMemory"))
+            : nullptr;
+        if (!ntReadVM || candidates.empty()) {
+            status.running.store(false, std::memory_order_release);
+            return;
+        }
+
+        uint64_t tick = 0;
+        while (!status.cancelRequested.load(std::memory_order_relaxed)) {
+            ++tick;
+            std::vector<std::vector<std::string>> rows;
+            rows.reserve(candidates.size());
+
+            auto fmtFloat = [](float v) {
+                std::ostringstream fs;
+                fs << std::setw(8) << std::fixed << std::setprecision(3) << v;
+                return fs.str();
+            };
+
+            for (auto& entry : candidates) {
+                RawTransform40 cur{};
+                SIZE_T bytesRead = 0;
+                NTSTATUS st = ntReadVM(hProcess, reinterpret_cast<PVOID>(entry.address),
+                                    &cur, sizeof(cur), &bytesRead);
+                if (!NT_SUCCESS(st) || bytesRead < sizeof(cur)) {
+                    continue;
+                }
+
+                std::memcpy(entry.rot, cur.rot, sizeof(cur.rot));
+                std::memcpy(entry.pos, cur.pos, sizeof(cur.pos));
+                std::memcpy(entry.scale, cur.scale, sizeof(cur.scale));
+
+               std::ostringstream addrOss;
+            addrOss << "0x" << std::hex << std::nouppercase << std::setw(14) << std::setfill('0') << entry.address;
+
+            rows.push_back({
+                addrOss.str(),
+                fmtFloat(entry.pos[0]),
+                fmtFloat(entry.pos[1]),
+                fmtFloat(entry.pos[2]),
+                fmtFloat(entry.scale[0]),
+                fmtFloat(entry.scale[1]),
+                fmtFloat(entry.scale[2]),
+                fmtFloat(entry.rot[0]),
+                fmtFloat(entry.rot[1]),
+                fmtFloat(entry.rot[2]),
+                fmtFloat(entry.rot[3]),
+                });
+            }
+
+            if (!ttyChannel.empty()) {
+                Printer::TableSpec spec{
+                "Transform Watch | Tick: " + std::to_string(tick),
+                "(No readable transform candidates)",
+                    {
+                        {"Address", 16, Printer::Align::Left},
+                        {"PosX",     8, Printer::Align::Right},
+                        {"PosY",     8, Printer::Align::Right},
+                        {"PosZ",     8, Printer::Align::Right},
+                        {"ScaleX",   8, Printer::Align::Right},
+                        {"ScaleY",   8, Printer::Align::Right},
+                        {"ScaleZ",   8, Printer::Align::Right},
+                        {"RotX",     8, Printer::Align::Right},
+                        {"RotY",     8, Printer::Align::Right},
+                        {"RotZ",     8, Printer::Align::Right},
+                        {"RotW",     8, Printer::Align::Right},
+                    },
+                    0
+                };
+                Printer::WriteTableToTty(ttyChannel, spec, rows);
+            }
+
+            Sleep(intervalMs);
+        }
+
+        status.running.store(false, std::memory_order_release);
+    } //\ MonitorTransformSignaturesWorker
+
+    bool StartTransformSignatureMonitor(
+        HANDLE hProcess,
+        std::vector<TransformSignatureMatch> candidates,
+        TransformScanStatus& status,
+        const std::string& ttyChannel,
+        DWORD intervalMs) {
+        if (!hProcess || hProcess == INVALID_HANDLE_VALUE || candidates.empty()) {
+            return false;
+        }
+
+        StopTransformSignatureMonitor(status);
+
+        status.cancelRequested.store(false, std::memory_order_relaxed);
+        status.regionsScanned.store(0, std::memory_order_relaxed);
+        status.bytesScanned.store(0, std::memory_order_relaxed);
+        status.matchesFound.store(candidates.size(), std::memory_order_relaxed);
+        status.running.store(true, std::memory_order_release);
+
+        std::lock_guard<std::mutex> lock(g_stxMTX);
+        g_stxTHRD = std::thread([hProcess,
+                                    movedCandidates = std::move(candidates),
+                                    &status,
+                                    ttyChannel,
+                                    intervalMs]() mutable {
+            MonitorTransformSignaturesWorker(
+                hProcess, std::move(movedCandidates), status, ttyChannel, intervalMs);
+        });
+        return true;
+    } //\ StartTransformSignatureMonitor
+
+    void StopTransformSignatureMonitor(TransformScanStatus& status) {
+        status.cancelRequested.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_stxMTX);
+        if (g_stxTHRD.joinable()) {
+            g_stxTHRD.join();
+        }
+        status.running.store(false, std::memory_order_release);
+    } //\ StopTransformSignatureMonitor
 
 } //\ ProcessHelper

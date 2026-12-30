@@ -1,4 +1,5 @@
 #pragma once
+#include <winsock2.h>
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -86,7 +87,9 @@ namespace ProcessHelper {
     void SetTransformScaleMax(float maxVal);
     bool StartTransformSignatureWorker(HANDLE hProcess, DWORD processId, const std::string& ptyTarget, int intervalMs);
     void StopTransformSignatureWorker(TransformScanStatus& status);
-    std::vector<TransformSignatureMatch> ScanTransformSignaturesNative(HANDLE hProcess, const TransformSignatureThresholds& thresholds, TransformScanStatus& status);
-
+    std::vector<TransformSignatureMatch> ScanTransformSignaturesNative(HANDLE hProcess, const TransformSignatureThresholds& thresholds, TransformScanStatus* status);
+    bool StartTransformSignatureMonitor( HANDLE hProcess, std::vector<TransformSignatureMatch> candidates, TransformScanStatus& status, const std::string& ttyChannel, DWORD intervalMs = 250);
+    void StopTransformSignatureMonitor(TransformScanStatus& status);
+    void MonitorTransformSignaturesWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs);
     
 }
