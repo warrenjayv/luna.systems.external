@@ -1,6 +1,7 @@
 #include "network.h"
 #include "process.h"
 #include "resolver.h"
+#include "printer.h"
 
 #include <windows.h>
 #include <winternl.h>
