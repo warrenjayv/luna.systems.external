@@ -6,6 +6,25 @@
 #include <chrono>
 #include <atomic>
 
+struct TransformBatchConfig {
+    size_t batchSize = 64;        // Matches filterall-style batching
+    uint32_t maxBadTicks = 3;     // Prune after N consecutive invalid/unreadable ticks
+    float zeroEpsilon = 1e-5f;    // Rejects all-zero pos / -0.0f artifacts
+    bool requireUnitQuat = true;  // Rejects (0,0,0,0) and unnormalized noise
+};
+
+struct TransformBatchEntry {
+    uintptr_t address = 0;
+    ULONG protect = 0;
+    float rot[4]{};       // x, y, z, w
+    float pos[3]{};       // x, y, z
+    float scale[3]{};     // x, y, z
+    size_t batchId = 0;
+    uint32_t hits = 0;
+    uint32_t badTicks = 0;
+    bool active = true;
+};
+
 struct TransformSignatureThresholds {
     float quatMin = -1.0f;
     float quatMax = 1.0f;
@@ -91,5 +110,10 @@ namespace ProcessHelper {
     bool StartTransformSignatureMonitor( HANDLE hProcess, std::vector<TransformSignatureMatch> candidates, TransformScanStatus& status, const std::string& ttyChannel, DWORD intervalMs = 250);
     void StopTransformSignatureMonitor(TransformScanStatus& status);
     void MonitorTransformSignaturesWorker(HANDLE hProcess, DWORD processId, std::string ptyTarget, int intervalMs);
-    
+    bool IsValidTransform40(const float rot[4],
+                        const float pos[3],
+                        const float scale[3],
+                        const TransformSignatureThresholds& t,
+                        const TransformBatchConfig& cfg);
+    std::vector<TransformBatchEntry> BuildTransformBatches( const std::vector<TransformSignatureMatch>& candidates, size_t batchSize = 64);
 }

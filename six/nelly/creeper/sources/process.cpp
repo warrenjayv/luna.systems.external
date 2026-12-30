@@ -197,7 +197,30 @@ bool MatchesTransform40(const RawTransform40& block, const TransformSignatureThr
         }
     }
     return true;
-}
+} //\  MatchesTransform40
+
+bool IsValidQuat4(const float q[4], float lo, float hi, bool requireUnit) {
+    float normSq = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        if (!InFiniteRange(q[i], lo, hi)) {
+            return false;
+        }
+        normSq += q[i] * q[i];
+    }
+    if (normSq <= 1e-6f) {
+        return false; // Rejects (0, 0, 0, 0)
+    }
+    if (requireUnit && (normSq < 0.5f || normSq > 1.5f)) {
+        return false;
+    }
+    return true;
+} //\ IsValidQuat4
+
+bool IsNearZero3(const float v[3], float eps) {
+    return (std::fabs(v[0]) <= eps) &&
+           (std::fabs(v[1]) <= eps) &&
+           (std::fabs(v[2]) <= eps);
+} //\ IsNearZero
 
 struct NativeMemBasicInfo {
     PVOID BaseAddress;
@@ -252,6 +275,62 @@ struct ActivePipe {
 static std::map<std::string, std::unique_ptr<PipeContext>> g_activePipes;
 
 namespace ProcessHelper {
+
+    bool IsValidTransform40(const float rot[4],
+                        const float pos[3],
+                        const float scale[3],
+                        const TransformSignatureThresholds& t,
+                        const TransformBatchConfig& cfg) {
+        // 1. Rotation: [-1, 1] and non-zero (optional unit-length check)
+        if (!IsValidQuat4(rot, t.quatMin, t.quatMax, cfg.requireUnitQuat)) {
+            return false;
+        }
+
+        // 2. Position: finite, in bounds, and NOT all zeroes
+        for (int i = 0; i < 3; ++i) {
+            if (!InFiniteRange(pos[i], t.posMin, t.posMax)) {
+                return false;
+            }
+        }
+        if (IsNearZero3(pos, cfg.zeroEpsilon)) {
+            return false;
+        }
+
+        // 3. Scale: strictly > 0 (kills 0.0 and -0.0) and <= scaleMax
+        for (int i = 0; i < 3; ++i) {
+            const float s = scale[i];
+            if (!std::isfinite(s) || s <= 0.0f || s > t.scaleMax) {
+                return false;
+            }
+        }
+
+        return true;
+    } //\ IsValidTransform40
+
+    std::vector<TransformBatchEntry> BuildTransformBatches(
+        const std::vector<TransformSignatureMatch>& candidates,
+        size_t batchSize) 
+    {
+
+        const size_t chunk = (batchSize == 0) ? 64 : batchSize;
+        std::vector<TransformBatchEntry> table;
+        table.reserve(candidates.size());
+
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
+            TransformBatchEntry entry{};
+            entry.address = c.address;
+            entry.protect = c.protect;
+            std::memcpy(entry.rot, c.rot, sizeof(entry.rot));
+            std::memcpy(entry.pos, c.pos, sizeof(entry.pos));
+            std::memcpy(entry.scale, c.scale, sizeof(entry.scale));
+            entry.batchId = i / chunk;
+            entry.active = true;
+            table.push_back(entry);
+        }
+        return table;
+    } //\ BuildTransformBatches
+
     HANDLE CreateNewPipeInstance(const std::wstring& pipeNameW) {
         return CreateNamedPipeW(
             pipeNameW.c_str(),
@@ -3189,10 +3268,10 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     } //\ StopTransformSignatureWorker
 
     void MonitorTransformSignaturesWorker(HANDLE hProcess,
-                                     std::vector<TransformSignatureMatch> candidates,
-                                     TransformScanStatus& status,
-                                     const std::string& ttyChannel,
-                                     DWORD intervalMs) {
+                                        std::vector<TransformSignatureMatch> candidates,
+                                        TransformScanStatus& status,
+                                        const std::string& ttyChannel,
+                                        DWORD intervalMs) {
         HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
         auto ntReadVM = hNtdll
             ? reinterpret_cast<pfnNtReadVirtualMemoryLocal>(GetProcAddress(hNtdll, "NtReadVirtualMemory"))
@@ -3202,53 +3281,86 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             return;
         }
 
+        const TransformSignatureThresholds thresholds = ProcessHelper::GetTransformThresholds();
+        TransformBatchConfig batchCfg{};
+        std::vector<TransformBatchEntry> batchTable =
+            ProcessHelper::BuildTransformBatches(candidates, batchCfg.batchSize);
+
+        // Initial scrub so dead candidates never enter tick 1
+        batchTable.erase(
+            std::remove_if(batchTable.begin(), batchTable.end(),
+                [&](const TransformBatchEntry& e) {
+                    return !ProcessHelper::IsValidTransform40(e.rot, e.pos, e.scale, thresholds, batchCfg);
+                }),
+            batchTable.end());
+
+        status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
+
+        auto fmtFloat = [](float v) {
+            std::ostringstream fs;
+            fs << std::setw(8) << std::fixed << std::setprecision(3) << v;
+            return fs.str();
+        };
+
         uint64_t tick = 0;
-        while (!status.cancelRequested.load(std::memory_order_relaxed)) {
+        while (!status.cancelRequested.load(std::memory_order_relaxed) && !batchTable.empty()) {
             ++tick;
             std::vector<std::vector<std::string>> rows;
-            rows.reserve(candidates.size());
+            rows.reserve(batchTable.size());
 
-            auto fmtFloat = [](float v) {
-                std::ostringstream fs;
-                fs << std::setw(8) << std::fixed << std::setprecision(3) << v;
-                return fs.str();
-            };
-
-            for (auto& entry : candidates) {
+            for (auto& entry : batchTable) {
                 RawTransform40 cur{};
                 SIZE_T bytesRead = 0;
                 NTSTATUS st = ntReadVM(hProcess, reinterpret_cast<PVOID>(entry.address),
                                     &cur, sizeof(cur), &bytesRead);
-                if (!NT_SUCCESS(st) || bytesRead < sizeof(cur)) {
+
+                const bool valid = NT_SUCCESS(st) &&
+                                bytesRead == sizeof(cur) &&
+                                ProcessHelper::IsValidTransform40(cur.rot, cur.pos, cur.scale, thresholds, batchCfg);
+                if (!valid) {
+                    ++entry.badTicks;
+                    entry.active = false;
                     continue;
                 }
 
+                entry.badTicks = 0;
+                entry.active = true;
+                ++entry.hits;
                 std::memcpy(entry.rot, cur.rot, sizeof(cur.rot));
                 std::memcpy(entry.pos, cur.pos, sizeof(cur.pos));
                 std::memcpy(entry.scale, cur.scale, sizeof(cur.scale));
 
-               std::ostringstream addrOss;
-            addrOss << "0x" << std::hex << std::nouppercase << std::setw(14) << std::setfill('0') << entry.address;
+                std::ostringstream addrOss;
+                addrOss << "0x" << std::hex << std::nouppercase << std::setw(14) << std::setfill('0') << entry.address;
 
-            rows.push_back({
-                addrOss.str(),
-                fmtFloat(entry.pos[0]),
-                fmtFloat(entry.pos[1]),
-                fmtFloat(entry.pos[2]),
-                fmtFloat(entry.scale[0]),
-                fmtFloat(entry.scale[1]),
-                fmtFloat(entry.scale[2]),
-                fmtFloat(entry.rot[0]),
-                fmtFloat(entry.rot[1]),
-                fmtFloat(entry.rot[2]),
-                fmtFloat(entry.rot[3]),
+                rows.push_back({
+                    addrOss.str(),
+                    fmtFloat(entry.pos[0]),
+                    fmtFloat(entry.pos[1]),
+                    fmtFloat(entry.pos[2]),
+                    fmtFloat(entry.scale[0]),
+                    fmtFloat(entry.scale[1]),
+                    fmtFloat(entry.scale[2]),
+                    fmtFloat(entry.rot[0]),
+                    fmtFloat(entry.rot[1]),
+                    fmtFloat(entry.rot[2]),
+                    fmtFloat(entry.rot[3]),
                 });
             }
 
+            // Prune candidates that failed validation/reads for maxBadTicks in a row
+            batchTable.erase(
+                std::remove_if(batchTable.begin(), batchTable.end(),
+                    [&](const TransformBatchEntry& e) { return e.badTicks >= batchCfg.maxBadTicks; }),
+                batchTable.end());
+
+            status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
+
             if (!ttyChannel.empty()) {
                 Printer::TableSpec spec{
-                "Transform Watch | Tick: " + std::to_string(tick),
-                "(No readable transform candidates)",
+                    "Transform Watch | Tick: " + std::to_string(tick) +
+                        " | Active: " + std::to_string(batchTable.size()),
+                    "(No valid transform candidates remaining)",
                     {
                         {"Address", 16, Printer::Align::Left},
                         {"PosX",     8, Printer::Align::Right},
@@ -3267,6 +3379,9 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 Printer::WriteTableToTty(ttyChannel, spec, rows);
             }
 
+            if (batchTable.empty()) {
+                break;
+            }
             Sleep(intervalMs);
         }
 
