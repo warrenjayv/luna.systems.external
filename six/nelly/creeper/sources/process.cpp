@@ -222,6 +222,63 @@ bool IsNearZero3(const float v[3], float eps) {
            (std::fabs(v[2]) <= eps);
 } //\ IsNearZero
 
+struct TrackedTransform {
+    TransformSignatureMatch state{};
+    bool hasPrevPos = false;
+    float prevPos[3]{};
+    bool hasPrevRot = false;
+    float prevRot[3]{}; // RotX, RotY, RotZ
+    std::chrono::steady_clock::time_point prevTime{};
+    float velocity = 0.0f;
+    float rotDelta[3]{};
+    bool rotChanged = false;
+    int unreadableStrikes = 0;
+}; //\ TrackedTransform
+
+bool HasRotXYZChanged(const float prevRot[3], const float curRot[4],
+                      float minDelta, float outDelta[3]) {
+    bool anyChanged = false;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float delta = std::fabs(curRot[axis] - prevRot[axis]);
+        outDelta[axis] = delta;
+        if (delta >= minDelta) {
+            anyChanged = true;
+        }
+    }
+    return anyChanged;
+}
+
+float ComputeVelocity(const float prev[3], const float cur[3], double dtSec) {
+    if (dtSec <= 1e-6) {
+        return 0.0f;
+    }
+    const double dx = static_cast<double>(cur[0]) - static_cast<double>(prev[0]);
+    const double dy = static_cast<double>(cur[1]) - static_cast<double>(prev[1]);
+    const double dz = static_cast<double>(cur[2]) - static_cast<double>(prev[2]);
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return static_cast<float>(dist / dtSec);
+} //\ ComputeVelocity
+
+void MergeCandidates(std::vector<TrackedTransform>& tracked,
+                     const std::vector<TransformSignatureMatch>& scanned,
+                     size_t maxTracked) {
+    for (const auto& m : scanned) {
+        auto it = std::find_if(tracked.begin(), tracked.end(),
+                               [&](const TrackedTransform& t) { return t.state.address == m.address; });
+        if (it == tracked.end()) {
+            if (tracked.size() >= maxTracked) {
+                break;
+            }
+            TrackedTransform entry{};
+            entry.state = m;
+            tracked.push_back(entry);
+        } else {
+            it->state.protect = m.protect;
+            it->unreadableStrikes = 0;
+        }
+    }
+} //\ MergeCandidates
+
 struct NativeMemBasicInfo {
     PVOID BaseAddress;
     PVOID AllocationBase;
@@ -3267,7 +3324,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         status.running.store(false, std::memory_order_release);
     } //\ StopTransformSignatureWorker
 
-    void MonitorTransformSignaturesWorker(HANDLE hProcess,
+    void MonitorTransformSignatureWorker(HANDLE hProcess,
                                         std::vector<TransformSignatureMatch> candidates,
                                         TransformScanStatus& status,
                                         const std::string& ttyChannel,
@@ -3283,16 +3340,13 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
         const TransformSignatureThresholds thresholds = ProcessHelper::GetTransformThresholds();
         TransformBatchConfig batchCfg{};
+        TransformMonitorConfig cfg{};
+        if (intervalMs > 0) {
+            cfg.intervalMs = intervalMs;
+        }
+
         std::vector<TransformBatchEntry> batchTable =
             ProcessHelper::BuildTransformBatches(candidates, batchCfg.batchSize);
-
-        // Initial scrub so dead candidates never enter tick 1
-        batchTable.erase(
-            std::remove_if(batchTable.begin(), batchTable.end(),
-                [&](const TransformBatchEntry& e) {
-                    return !ProcessHelper::IsValidTransform40(e.rot, e.pos, e.scale, thresholds, batchCfg);
-                }),
-            batchTable.end());
 
         status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
 
@@ -3302,8 +3356,48 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             return fs.str();
         };
 
+        auto lastRescan = std::chrono::steady_clock::now();
+        auto prevTickTime = lastRescan;
+        bool hasPrevSample = false;
+
         uint64_t tick = 0;
-        while (!status.cancelRequested.load(std::memory_order_relaxed) && !batchTable.empty()) {
+        while (!status.cancelRequested.load(std::memory_order_relaxed)) {
+            const auto now = std::chrono::steady_clock::now();
+
+            if (cfg.rescanPeriod.count() > 0 && (now - lastRescan) >= cfg.rescanPeriod) {
+                TransformSignatureThresholds scanThresholds = ProcessHelper::GetTransformThresholds();
+                scanThresholds.maxMatches = 0; // full-space rescan
+
+                auto freshMatches = ProcessHelper::ScanTransformSignaturesNative(
+                    hProcess, scanThresholds, &status);
+                auto freshBatches = ProcessHelper::BuildTransformBatches(
+                    freshMatches, batchCfg.batchSize);
+
+                for (auto& cand : freshBatches) {
+                    if (batchTable.size() >= cfg.maxTrackedCandidates) {
+                        break;
+                    }
+                    const bool exists = std::any_of(
+                        batchTable.begin(), batchTable.end(),
+                        [&](const TransformBatchEntry& existing) {
+                            return existing.address == cand.address;
+                        });
+                    if (!exists) {
+                        cand.hits = 0;
+                        cand.badTicks = 0;
+                        cand.active = true;
+                        batchTable.push_back(std::move(cand));
+                    }
+                }
+
+                lastRescan = std::chrono::steady_clock::now();
+            }
+
+            const double dtSec = hasPrevSample
+                ? std::chrono::duration<double>(now - prevTickTime).count()
+                : 0.0;
+            prevTickTime = now;
+
             ++tick;
             std::vector<std::vector<std::string>> rows;
             rows.reserve(batchTable.size());
@@ -3323,12 +3417,31 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                     continue;
                 }
 
+                bool movedOrRotated = false;
+                if (entry.hits > 0 && dtSec > 1e-6) {
+                    const double dx = static_cast<double>(cur.pos[0]) - static_cast<double>(entry.pos[0]);
+                    const double dy = static_cast<double>(cur.pos[1]) - static_cast<double>(entry.pos[1]);
+                    const double dz = static_cast<double>(cur.pos[2]) - static_cast<double>(entry.pos[2]);
+                    const double vel = std::sqrt(dx * dx + dy * dy + dz * dz) / dtSec;
+
+                    const bool rotChanged =
+                        std::fabs(cur.rot[0] - entry.rot[0]) >= thresholds.minRotDelta ||
+                        std::fabs(cur.rot[1] - entry.rot[1]) >= thresholds.minRotDelta ||
+                        std::fabs(cur.rot[2] - entry.rot[2]) >= thresholds.minRotDelta;
+
+                    movedOrRotated = (vel >= thresholds.minPositionVelocity) || rotChanged;
+                }
+
                 entry.badTicks = 0;
                 entry.active = true;
                 ++entry.hits;
                 std::memcpy(entry.rot, cur.rot, sizeof(cur.rot));
                 std::memcpy(entry.pos, cur.pos, sizeof(cur.pos));
                 std::memcpy(entry.scale, cur.scale, sizeof(cur.scale));
+
+                if (!movedOrRotated) {
+                    continue;
+                }
 
                 std::ostringstream addrOss;
                 addrOss << "0x" << std::hex << std::nouppercase << std::setw(14) << std::setfill('0') << entry.address;
@@ -3348,10 +3461,14 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 });
             }
 
-            // Prune candidates that failed validation/reads for maxBadTicks in a row
+            hasPrevSample = true;
+
+            const int maxBad = (cfg.maxUnreadableStrikes > 0)
+                ? cfg.maxUnreadableStrikes
+                : batchCfg.maxBadTicks;
             batchTable.erase(
                 std::remove_if(batchTable.begin(), batchTable.end(),
-                    [&](const TransformBatchEntry& e) { return e.badTicks >= batchCfg.maxBadTicks; }),
+                    [&](const TransformBatchEntry& e) { return e.badTicks >= maxBad; }),
                 batchTable.end());
 
             status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
@@ -3359,8 +3476,8 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             if (!ttyChannel.empty()) {
                 Printer::TableSpec spec{
                     "Transform Watch | Tick: " + std::to_string(tick) +
-                        " | Active: " + std::to_string(batchTable.size()),
-                    "(No valid transform candidates remaining)",
+                        " | Tracked: " + std::to_string(batchTable.size()),
+                    "(No moving/rotating transform candidates)",
                     {
                         {"Address", 16, Printer::Align::Left},
                         {"PosX",     8, Printer::Align::Right},
@@ -3379,14 +3496,11 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 Printer::WriteTableToTty(ttyChannel, spec, rows);
             }
 
-            if (batchTable.empty()) {
-                break;
-            }
-            Sleep(intervalMs);
+            Sleep(cfg.intervalMs);
         }
 
         status.running.store(false, std::memory_order_release);
-    } //\ MonitorTransformSignaturesWorker
+    } //\   MonitorTransformSignatureWorker
 
     bool StartTransformSignatureMonitor(
         HANDLE hProcess,
@@ -3406,24 +3520,38 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         status.matchesFound.store(candidates.size(), std::memory_order_relaxed);
         status.running.store(true, std::memory_order_release);
 
-        std::lock_guard<std::mutex> lock(g_stxMTX);
-        g_stxTHRD = std::thread([hProcess,
+        try {
+            std::lock_guard<std::mutex> lock(g_stxMTX);
+            g_stxTHRD = std::thread([hProcess,
                                     movedCandidates = std::move(candidates),
                                     &status,
                                     ttyChannel,
                                     intervalMs]() mutable {
-            MonitorTransformSignaturesWorker(
-                hProcess, std::move(movedCandidates), status, ttyChannel, intervalMs);
-        });
+                MonitorTransformSignatureWorker(
+                    hProcess, std::move(movedCandidates), status, ttyChannel, intervalMs);
+            });
+        } catch (...) {
+            status.running.store(false, std::memory_order_release);
+            return false;
+        }
         return true;
     } //\ StartTransformSignatureMonitor
 
     void StopTransformSignatureMonitor(TransformScanStatus& status) {
         status.cancelRequested.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lock(g_stxMTX);
-        if (g_stxTHRD.joinable()) {
-            g_stxTHRD.join();
+
+        std::thread workerToJoin;
+        {
+            std::lock_guard<std::mutex> lock(g_stxMTX);
+            if (g_stxTHRD.joinable()) {
+                workerToJoin = std::move(g_stxTHRD);
+            }
         }
+
+        if (workerToJoin.joinable()) {
+            workerToJoin.join();
+        }
+
         status.running.store(false, std::memory_order_release);
     } //\ StopTransformSignatureMonitor
 

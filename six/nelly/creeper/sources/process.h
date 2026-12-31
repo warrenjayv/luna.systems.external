@@ -30,12 +30,24 @@ struct TransformSignatureThresholds {
     float quatMax = 1.0f;
     float posMin  = -3000.0f;
     float posMax  = 3000.0f;
-    float scaleMinExclusive = 0.0f; // Rejects 0 and negative values
+    float scaleMinExclusive = 0.0f;
     float scaleMax = 10.0f;
-    size_t stride = 4;              // 4-byte float alignment; 1 for unaligned
-    size_t maxMatches = 10000;
+    size_t stride = 4;
+    size_t maxMatches = 0;          // 0 = scan entire address space without early exit
     bool includeExecutable = false;
-}; //\ TransformSignatureThresholds
+    float minPositionVelocity = 0.25f;
+    float minRotDelta = 0.002f;    
+    bool requireMovingOnly = true;
+    bool requireRotChange = true;  
+    bool requireBothPosAndRot = false;
+};
+
+struct TransformMonitorConfig {
+    DWORD intervalMs = 300;
+    std::chrono::milliseconds rescanPeriod{30000}; // RESCAN_PERIOD
+    size_t maxTrackedCandidates = 2000;
+    int maxUnreadableStrikes = 3;
+};
 
 struct TransformSignatureMatch {
     uintptr_t address = 0;
