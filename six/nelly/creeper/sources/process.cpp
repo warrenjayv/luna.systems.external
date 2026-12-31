@@ -3383,6 +3383,8 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
         constexpr float kScaleEpsilon = 1e-4f;
         constexpr int kMaxScaleChanges = 1; // 1 = reject immediately on first scale change
+        constexpr uint64_t kMaxIdleTicks = 60;
+
         std::unordered_map<uintptr_t, int> scaleViolations;
         std::unordered_set<uintptr_t> rejectedAddresses;
 
@@ -3391,6 +3393,8 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         bool hasPrevSample = false;
 
         uint64_t tick = 0;
+        uint64_t ticksWithoutMotion = 0;
+
         while (!status.cancelRequested.load(std::memory_order_relaxed)) {
             const auto now = std::chrono::steady_clock::now();
             bool rescanningNow = false;
@@ -3452,6 +3456,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                     }
                 }
 
+                ticksWithoutMotion = 0;
                 lastRescan = std::chrono::steady_clock::now();
             }
 
@@ -3569,6 +3574,19 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                     }),
                 batchTable.end());
 
+            bool clearedIdle = false;
+            if (!rows.empty()) {
+                ticksWithoutMotion = 0;
+            } else if (!batchTable.empty()) {
+                ++ticksWithoutMotion;
+                if (ticksWithoutMotion >= kMaxIdleTicks) {
+                    batchTable.clear();
+                    scaleViolations.clear();
+                    ticksWithoutMotion = 0;
+                    clearedIdle = true;
+                }
+            }
+
             status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
 
             if (!ttyChannel.empty()) {
@@ -3576,6 +3594,9 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                                     " | Tracked: " + std::to_string(batchTable.size());
                 if (rescanningNow) {
                     title += " | Rescan Done (+" + std::to_string(newlyAdded) + ")";
+                }
+                if (clearedIdle) {
+                    title += " | Idle 60 ticks: cleared";
                 }
 
                 Printer::TableSpec spec{
@@ -3604,7 +3625,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
         status.running.store(false, std::memory_order_release);
     } //\ MonitorTransformSignatureWorker
-
+        
     bool StartTransformSignatureMonitor(
         HANDLE hProcess,
         std::vector<TransformSignatureMatch> candidates,
