@@ -3325,10 +3325,10 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     } //\ StopTransformSignatureWorker
 
     void MonitorTransformSignatureWorker(HANDLE hProcess,
-                                        std::vector<TransformSignatureMatch> candidates,
-                                        TransformScanStatus& status,
-                                        const std::string& ttyChannel,
-                                        DWORD intervalMs) {
+                                     std::vector<TransformSignatureMatch> candidates,
+                                     TransformScanStatus& status,
+                                     const std::string& ttyChannel,
+                                     DWORD intervalMs) {
         HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
         auto ntReadVM = hNtdll
             ? reinterpret_cast<pfnNtReadVirtualMemoryLocal>(GetProcAddress(hNtdll, "NtReadVirtualMemory"))
@@ -3356,6 +3356,11 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             return fs.str();
         };
 
+        constexpr float kScaleEpsilon = 1e-4f;
+        constexpr int kMaxScaleChanges = 1; // 1 = reject immediately on first scale change
+        std::unordered_map<uintptr_t, int> scaleViolations;
+        std::unordered_set<uintptr_t> rejectedAddresses;
+
         auto lastRescan = std::chrono::steady_clock::now();
         auto prevTickTime = lastRescan;
         bool hasPrevSample = false;
@@ -3376,6 +3381,9 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 for (auto& cand : freshBatches) {
                     if (batchTable.size() >= cfg.maxTrackedCandidates) {
                         break;
+                    }
+                    if (rejectedAddresses.find(cand.address) != rejectedAddresses.end()) {
+                        continue;
                     }
                     const bool exists = std::any_of(
                         batchTable.begin(), batchTable.end(),
@@ -3402,6 +3410,12 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             std::vector<std::vector<std::string>> rows;
             rows.reserve(batchTable.size());
 
+            const uint32_t maxBad = (cfg.maxUnreadableStrikes > 0)
+                ? static_cast<uint32_t>(cfg.maxUnreadableStrikes)
+                : batchCfg.maxBadTicks;
+
+            std::unordered_set<size_t> poisonedBatches;
+
             for (auto& entry : batchTable) {
                 RawTransform40 cur{};
                 SIZE_T bytesRead = 0;
@@ -3414,6 +3428,28 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 if (!valid) {
                     ++entry.badTicks;
                     entry.active = false;
+                    continue;
+                }
+
+                bool scaleChanged = false;
+                if (entry.hits > 0) {
+                    const float dsx = std::fabs(cur.scale[0] - entry.scale[0]);
+                    const float dsy = std::fabs(cur.scale[1] - entry.scale[1]);
+                    const float dsz = std::fabs(cur.scale[2] - entry.scale[2]);
+                    scaleChanged = (dsx > kScaleEpsilon) ||
+                                (dsy > kScaleEpsilon) ||
+                                (dsz > kScaleEpsilon);
+                }
+
+                if (scaleChanged) {
+                    int& violations = scaleViolations[entry.address];
+                    ++violations;
+                    if (violations >= kMaxScaleChanges) {
+                        entry.active = false;
+                        entry.badTicks = maxBad;
+                        rejectedAddresses.insert(entry.address);
+                        poisonedBatches.insert(entry.batchId);
+                    }
                     continue;
                 }
 
@@ -3461,14 +3497,27 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 });
             }
 
+            if (!poisonedBatches.empty()) {
+                for (auto& entry : batchTable) {
+                    if (poisonedBatches.find(entry.batchId) != poisonedBatches.end()) {
+                        entry.active = false;
+                        entry.badTicks = maxBad;
+                        rejectedAddresses.insert(entry.address);
+                    }
+                }
+            }
+
             hasPrevSample = true;
 
-            const int maxBad = (cfg.maxUnreadableStrikes > 0)
-                ? cfg.maxUnreadableStrikes
-                : batchCfg.maxBadTicks;
             batchTable.erase(
                 std::remove_if(batchTable.begin(), batchTable.end(),
-                    [&](const TransformBatchEntry& e) { return e.badTicks >= maxBad; }),
+                    [&](const TransformBatchEntry& e) {
+                        const bool drop = e.badTicks >= maxBad;
+                        if (drop) {
+                            scaleViolations.erase(e.address);
+                        }
+                        return drop;
+                    }),
                 batchTable.end());
 
             status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
@@ -3500,7 +3549,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         }
 
         status.running.store(false, std::memory_order_release);
-    } //\   MonitorTransformSignatureWorker
+    } //\ MonitorTransformSignatureWorker
 
     bool StartTransformSignatureMonitor(
         HANDLE hProcess,

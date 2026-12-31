@@ -44,7 +44,7 @@ struct TransformSignatureThresholds {
 
 struct TransformMonitorConfig {
     DWORD intervalMs = 300;
-    std::chrono::milliseconds rescanPeriod{30000}; // RESCAN_PERIOD
+    std::chrono::milliseconds rescanPeriod{300000}; // RESCAN_PERIOD
     size_t maxTrackedCandidates = 2000;
     int maxUnreadableStrikes = 3;
 };
