@@ -3350,10 +3350,10 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
     } //\ StopTransformSignatureWorker
 
     void MonitorTransformSignatureWorker(HANDLE hProcess,
-                                     std::vector<TransformSignatureMatch> candidates,
-                                     TransformScanStatus& status,
-                                     const std::string& ttyChannel,
-                                     DWORD intervalMs) {
+                                        std::vector<TransformSignatureMatch> candidates,
+                                        TransformScanStatus& status,
+                                        const std::string& ttyChannel,
+                                        DWORD intervalMs) {
         HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
         auto ntReadVM = hNtdll
             ? reinterpret_cast<pfnNtReadVirtualMemoryLocal>(GetProcAddress(hNtdll, "NtReadVirtualMemory"))
@@ -3393,8 +3393,36 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         uint64_t tick = 0;
         while (!status.cancelRequested.load(std::memory_order_relaxed)) {
             const auto now = std::chrono::steady_clock::now();
+            bool rescanningNow = false;
+            size_t newlyAdded = 0;
 
             if (cfg.rescanPeriod.count() > 0 && (now - lastRescan) >= cfg.rescanPeriod) {
+                rescanningNow = true;
+
+                if (!ttyChannel.empty()) {
+                    Printer::TableSpec scanSpec{
+                        "Transform Watch | Tick: " + std::to_string(tick + 1) +
+                            " | Tracked: " + std::to_string(batchTable.size()) +
+                            " | [RESCANNING FULL MEMORY]",
+                        "Scanning committed regions...",
+                        {
+                            {"Address", 16, Printer::Align::Left},
+                            {"PosX",     8, Printer::Align::Right},
+                            {"PosY",     8, Printer::Align::Right},
+                            {"PosZ",     8, Printer::Align::Right},
+                            {"ScaleX",   8, Printer::Align::Right},
+                            {"ScaleY",   8, Printer::Align::Right},
+                            {"ScaleZ",   8, Printer::Align::Right},
+                            {"RotX",     8, Printer::Align::Right},
+                            {"RotY",     8, Printer::Align::Right},
+                            {"RotZ",     8, Printer::Align::Right},
+                            {"RotW",     8, Printer::Align::Right},
+                        },
+                        0
+                    };
+                    Printer::WriteTableToTty(ttyChannel, scanSpec, {});
+                }
+
                 TransformSignatureThresholds scanThresholds = ProcessHelper::GetTransformThresholds();
                 scanThresholds.maxMatches = 0; // full-space rescan
 
@@ -3420,6 +3448,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                         cand.badTicks = 0;
                         cand.active = true;
                         batchTable.push_back(std::move(cand));
+                        ++newlyAdded;
                     }
                 }
 
@@ -3485,12 +3514,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                     const double dz = static_cast<double>(cur.pos[2]) - static_cast<double>(entry.pos[2]);
                     const double vel = std::sqrt(dx * dx + dy * dy + dz * dz) / dtSec;
 
-                    const bool rotChanged =
-                        std::fabs(cur.rot[0] - entry.rot[0]) >= thresholds.minRotDelta ||
-                        std::fabs(cur.rot[1] - entry.rot[1]) >= thresholds.minRotDelta ||
-                        std::fabs(cur.rot[2] - entry.rot[2]) >= thresholds.minRotDelta;
-
-                    movedOrRotated = (vel >= thresholds.minPositionVelocity); //|| rotChanged;
+                    movedOrRotated = (vel >= thresholds.minPositionVelocity);
                 }
 
                 entry.badTicks = 0;
@@ -3548,9 +3572,14 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
             status.matchesFound.store(batchTable.size(), std::memory_order_relaxed);
 
             if (!ttyChannel.empty()) {
+                std::string title = "Transform Watch | Tick: " + std::to_string(tick) +
+                                    " | Tracked: " + std::to_string(batchTable.size());
+                if (rescanningNow) {
+                    title += " | Rescan Done (+" + std::to_string(newlyAdded) + ")";
+                }
+
                 Printer::TableSpec spec{
-                    "Transform Watch | Tick: " + std::to_string(tick) +
-                        " | Tracked: " + std::to_string(batchTable.size()),
+                    title,
                     "(No moving/rotating transform candidates)",
                     {
                         {"Address", 16, Printer::Align::Left},
@@ -3574,7 +3603,6 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         }
 
         status.running.store(false, std::memory_order_release);
-
     } //\ MonitorTransformSignatureWorker
 
     bool StartTransformSignatureMonitor(

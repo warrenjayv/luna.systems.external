@@ -35,7 +35,7 @@ struct TransformSignatureThresholds {
     size_t stride = 4;
     size_t maxMatches = 0;          // 0 = scan entire address space without early exit
     bool includeExecutable = false;
-    float minPositionVelocity = 0.25f;
+    float minPositionVelocity = 0.005f;
     float minRotDelta = 0.002f;    
     bool requireMovingOnly = true;
     bool requireRotChange = true;  
