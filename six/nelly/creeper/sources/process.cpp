@@ -3213,6 +3213,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         constexpr uintptr_t kMaxAddr = 0x7FFE0000ULL;
     #endif
 
+        constexpr SIZE_T kMaxChunk = 16 * 1024 * 1024;
         std::vector<uint8_t> buffer(1024 * 1024);
 
         while (addr < kMaxAddr) {
@@ -3234,18 +3235,35 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                 continue;
             }
 
-            if (mbi.State == MEM_COMMIT && IsReadableRegion(mbi.Protect, thresholds.includeExecutable) &&
+            if (mbi.State == MEM_COMMIT &&
+                IsReadableRegion(mbi.Protect, thresholds.includeExecutable) &&
                 size >= sizeof(RawTransform40)) {
-                const SIZE_T cap = static_cast<SIZE_T>(
-                    (std::min)(size, static_cast<uintptr_t>(16 * 1024 * 1024)));
-                if (buffer.size() < cap) {
-                    buffer.resize(cap);
-                }
+                uintptr_t cursor = base;
+                const uintptr_t regionEnd = base + size;
 
-                SIZE_T bytesRead = 0;
-                if (NT_SUCCESS(ntReadVM(hProcess, reinterpret_cast<PVOID>(base),
-                                        buffer.data(), cap, &bytesRead)) &&
-                    bytesRead >= sizeof(RawTransform40)) {
+                while (cursor < regionEnd) {
+                    if (status && status->cancelRequested.load(std::memory_order_relaxed)) {
+                        return matches;
+                    }
+
+                    const uintptr_t remaining = regionEnd - cursor;
+                    if (remaining < sizeof(RawTransform40)) {
+                        break;
+                    }
+
+                    const SIZE_T cap = static_cast<SIZE_T>(
+                        (std::min)(remaining, static_cast<uintptr_t>(kMaxChunk)));
+                    if (buffer.size() < cap) {
+                        buffer.resize(cap);
+                    }
+
+                    SIZE_T bytesRead = 0;
+                    if (!NT_SUCCESS(ntReadVM(hProcess, reinterpret_cast<PVOID>(cursor),
+                                            buffer.data(), cap, &bytesRead)) ||
+                        bytesRead < sizeof(RawTransform40)) {
+                        break;
+                    }
+
                     if (status) {
                         status->regionsScanned.fetch_add(1, std::memory_order_relaxed);
                         status->bytesScanned.fetch_add(bytesRead, std::memory_order_relaxed);
@@ -3262,7 +3280,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
 
                         if (MatchesTransform40(candidate, thresholds)) {
                             TransformSignatureMatch m{};
-                            m.address = base + static_cast<uintptr_t>(off);
+                            m.address = cursor + static_cast<uintptr_t>(off);
                             std::memcpy(m.rot, candidate.rot, sizeof(m.rot));
                             std::memcpy(m.pos, candidate.pos, sizeof(m.pos));
                             std::memcpy(m.scale, candidate.scale, sizeof(m.scale));
@@ -3277,10 +3295,17 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                             }
                         }
 
-                        if (off > lastOffset - step) {
+                        if (lastOffset - off < step) {
                             break;
                         }
                     }
+
+                    // Overlap by (sizeof(RawTransform40) - step) so structs straddling a chunk boundary aren't missed.
+                    const size_t overlap = (bytesRead >= sizeof(RawTransform40))
+                        ? (std::min)(static_cast<size_t>(bytesRead), sizeof(RawTransform40) - 1)
+                        : 0;
+                    const size_t advance = (bytesRead > overlap) ? (bytesRead - overlap) : bytesRead;
+                    cursor += static_cast<uintptr_t>(advance);
                 }
             }
 
@@ -3465,7 +3490,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
                         std::fabs(cur.rot[1] - entry.rot[1]) >= thresholds.minRotDelta ||
                         std::fabs(cur.rot[2] - entry.rot[2]) >= thresholds.minRotDelta;
 
-                    movedOrRotated = (vel >= thresholds.minPositionVelocity) || rotChanged;
+                    movedOrRotated = (vel >= thresholds.minPositionVelocity); //|| rotChanged;
                 }
 
                 entry.badTicks = 0;
@@ -3549,6 +3574,7 @@ bool StartBatchMonitor(HANDLE hProcess, DWORD processId, const std::string& ptyT
         }
 
         status.running.store(false, std::memory_order_release);
+
     } //\ MonitorTransformSignatureWorker
 
     bool StartTransformSignatureMonitor(
